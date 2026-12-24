@@ -1,0 +1,58 @@
+// ============================================================================
+// Standardized Frequency-Tiered Bind Groups: @group(0) & @group(1)
+// Maximum storage buffers in @group(1) = 6 (leaving 2 for @group(3) => <= 8)
+// ============================================================================
+
+#include "./types.wgsl"
+#include "./math.wgsl"
+
+@group(0) @binding(0) var<uniform> frame : FrameUniforms;
+@group(0) @binding(1) var linearSampler : sampler;
+@group(0) @binding(2) var nearestSampler : sampler;
+
+@group(1) @binding(0) var<storage, read> vertices : array<PackedVertex>;
+@group(1) @binding(1) var<storage, read> indices : array<u32>;
+@group(1) @binding(2) var<storage, read> bvhNodes : array<BvhNode>;
+@group(1) @binding(3) var<storage, read> instances : array<InstanceDescriptor>;
+@group(1) @binding(4) var<storage, read> materials : array<MaterialGPU>;
+@group(1) @binding(5) var<storage, read> emissiveTris : array<EmissiveTriangleGPU>;
+@group(1) @binding(6) var sceneTexTier0 : texture_2d_array<f32>;
+@group(1) @binding(7) var sceneTexTier1 : texture_2d_array<f32>;
+@group(1) @binding(8) var sceneTexTier2 : texture_2d_array<f32>;
+@group(1) @binding(9) var hdriEnvTex : texture_2d<f32>;
+
+// Dispatches a packed `(tier << 16) | layer` texture handle to its resolution-tiered
+// `texture_2d_array<f32>` using explicit `textureSampleLevel` (mandatory in compute shaders
+// where implicit screen-space derivatives do not exist).
+fn sampleSceneTexture(packedHandle : u32, uv : vec2<f32>, lod : f32) -> vec4<f32> {
+    if (packedHandle == TEXTURE_HANDLE_NONE) {
+        return vec4<f32>(1.0);
+    }
+    let tier = packedHandle >> 16u;
+    let layer = i32(packedHandle & 0xffffu);
+    let wrappedUv = fract(uv);
+
+    if (tier == 0u) {
+        return textureSampleLevel(sceneTexTier0, linearSampler, wrappedUv, layer, lod);
+    }
+    if (tier == 1u) {
+        return textureSampleLevel(sceneTexTier1, linearSampler, wrappedUv, layer, lod);
+    }
+    if (tier == 2u) {
+        return textureSampleLevel(sceneTexTier2, linearSampler, wrappedUv, layer, lod);
+    }
+    return vec4<f32>(1.0);
+}
+
+// Evaluates the equirectangular HDRI sky/studio dome in linear HDR space on ray misses.
+fn evaluateHdriEnv(dir : vec3<f32>) -> vec3<f32> {
+    if ((frame.restirConfig.x & RESTIR_FLAG_HDRI) == 0u) {
+        return vec3<f32>(0.0);
+    }
+    let d = safeNormalize(dir);
+    let phi = atan2(d.z, d.x);
+    let u = fract(phi * (0.5 * INV_PI) + 1.0);
+    let v = acos(clamp(d.y, -1.0, 1.0)) * INV_PI;
+    let rgb = textureSampleLevel(hdriEnvTex, linearSampler, vec2<f32>(u, v), 0.0).rgb;
+    return sanitizeRadiance(rgb * frame.tuningParams.z);
+}
