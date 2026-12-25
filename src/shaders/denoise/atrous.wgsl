@@ -1,8 +1,9 @@
 // ============================================================================
 // Pass 6B: Dual-Channel Roughness-Adaptive À-Trous Wavelet Filter & Remodulation
-// - Diffuse receives full 4-iteration wide spatial filtering
-// - Specular adapts kernel footprint & edge stoppers by roughness^2 (zero blur on mirrors!)
-// - Final iteration (isFinalIter == 1) remodulates Diffuse + Specular + Emissive -> hdrResolvedOut
+// - Diffuse receives full 4-iteration wide spatial filtering (using fast pow64Fast)
+// - Specular adapts kernel footprint & edge stoppers by roughness (0 blur on mirrors!)
+// - Pure metallic mirrors with zero diffuse skip all 24 wavelet taps losslessly
+// - Specialized to hardware `f16` (`half`/`half3`) when `shader-f16` is supported
 // ============================================================================
 
 #include "../common/types.wgsl"
@@ -61,82 +62,92 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     var filteredSpec = centerSpec;
 
     if (denoiserOn) {
-        let centerN = octDecode(centerGb.xy);
         let centerRough = centerGb.z;
-        let depthGrad = max(textureLoad(gbMotionMeta, coord, 0).z, 1e-4);
-
-        let diffLum = luminance(centerDiff.rgb);
-        let diffVar = max(centerDiff.a, 1e-4);
-        let sigmaDiffL = 4.0 * sqrt(diffVar) + 1e-4;
-
-        let specLum = luminance(centerSpec.rgb);
-        let specVar = max(centerSpec.a, 1e-4);
-        let sigmaSpecL = mix(1.2, 4.0, centerRough) * sqrt(specVar) + 1e-4;
-
-        // Roughness-adaptive specular kernel: mirrors (< 0.06) skip spatial blur completely!
         let doSpecFilter = centerRough >= 0.06 && (atrousParams.x <= 4u || centerRough >= 0.25);
-        let specNormPow = mix(256.0, 48.0, centerRough);
-        let specRoughScale = mix(40.0, 10.0, centerRough);
+        let doDiffFilter =
+            centerDiff.a > 1e-7 || dot(centerDiff.rgb, centerDiff.rgb) > 1e-10;
 
-        let stepSize = i32(max(1u, atrousParams.x));
-        let kernelWeights = array<f32, 3>(1.0, 2.0 / 3.0, 1.0 / 6.0);
+        // Pure metallic mirrors with zero diffuse bypass all 24 wavelet taps cleanly!
+        if (doDiffFilter || doSpecFilter) {
+            let centerN = octDecode(centerGb.xy);
+            let depthGrad = max(textureLoad(gbMotionMeta, coord, 0).z, 1e-4);
 
-        var sumDiff = centerDiff.rgb;
-        var sumDiffVar = diffVar;
-        var sumDiffW : f32 = 1.0;
+            let diffLum = luminance(centerDiff.rgb);
+            let diffVar = max(centerDiff.a, 1e-4);
+            let invSigmaDiffL = 1.0 / (4.0 * sqrt(diffVar) + 1e-4);
 
-        var sumSpec = centerSpec.rgb;
-        var sumSpecVar = specVar;
-        var sumSpecW : f32 = 1.0;
+            let specLum = luminance(centerSpec.rgb);
+            let specVar = max(centerSpec.a, 1e-4);
+            let invSigmaSpecL = 1.0 / (mix(1.2, 4.0, centerRough) * sqrt(specVar) + 1e-4);
 
-        for (var dy : i32 = -2; dy <= 2; dy = dy + 1) {
-            for (var dx : i32 = -2; dx <= 2; dx = dx + 1) {
-                if (dx == 0 && dy == 0) {
-                    continue;
-                }
-                let p = coord + vec2<i32>(dx * stepSize, dy * stepSize);
-                if (p.x < 0 || p.x >= i32(width) || p.y < 0 || p.y >= i32(height)) {
-                    continue;
-                }
+            let specNormPow = mix(256.0, 48.0, centerRough);
+            let specRoughScale = mix(40.0, 10.0, centerRough);
 
-                let pGb = textureLoad(gbNormalRoughDepth, p, 0);
-                if (pGb.w <= 0.0) {
-                    continue;
-                }
+            let stepSize = i32(max(1u, atrousParams.x));
+            let invDepthDenom = 1.0 / (depthGrad * f32(stepSize) * 3.0 + 0.02 * centerDepth);
+            let kernelWeights = array<f32, 3>(1.0, 2.0 / 3.0, 1.0 / 6.0);
 
-                let pN = octDecode(pGb.xy);
-                let NdotP = max(0.0, dot(centerN, pN));
-                let kW = kernelWeights[abs(dx)] * kernelWeights[abs(dy)];
-                let wDepth = exp(-abs(centerDepth - pGb.w) / (depthGrad * f32(stepSize) * 3.0 + 0.02 * centerDepth));
+            var sumDiff = half3(centerDiff.rgb);
+            var sumDiffVar : f32 = diffVar;
+            var sumDiffW : f32 = 1.0;
 
-                // Diffuse tap
-                let pDiff = textureLoad(inDiffColorTex, p, 0);
-                let wDiffN = pow(NdotP, 64.0);
-                let wDiffL = exp(-abs(diffLum - luminance(pDiff.rgb)) / sigmaDiffL);
-                let wD = kW * wDiffN * wDepth * wDiffL;
-                sumDiff += pDiff.rgb * wD;
-                sumDiffVar += pDiff.a * (wD * wD);
-                sumDiffW += wD;
+            var sumSpec = half3(centerSpec.rgb);
+            var sumSpecVar : f32 = specVar;
+            var sumSpecW : f32 = 1.0;
 
-                // Roughness-adaptive Specular tap
-                if (doSpecFilter) {
-                    let pSpec = textureLoad(inSpecColorTex, p, 0);
-                    let wSpecN = pow(NdotP, specNormPow);
-                    let wSpecR = exp(-abs(centerRough - pGb.z) * specRoughScale);
-                    let wSpecL = exp(-abs(specLum - luminance(pSpec.rgb)) / sigmaSpecL);
-                    let wS = kW * wSpecN * wDepth * wSpecR * wSpecL;
-                    sumSpec += pSpec.rgb * wS;
-                    sumSpecVar += pSpec.a * (wS * wS);
-                    sumSpecW += wS;
+            for (var dy : i32 = -2; dy <= 2; dy = dy + 1) {
+                let kWy = kernelWeights[abs(dy)];
+                for (var dx : i32 = -2; dx <= 2; dx = dx + 1) {
+                    if (dx == 0 && dy == 0) {
+                        continue;
+                    }
+                    let p = coord + vec2<i32>(dx * stepSize, dy * stepSize);
+                    if (p.x < 0 || p.x >= i32(width) || p.y < 0 || p.y >= i32(height)) {
+                        continue;
+                    }
+
+                    let pGb = textureLoad(gbNormalRoughDepth, p, 0);
+                    if (pGb.w <= 0.0) {
+                        continue;
+                    }
+
+                    let pN = octDecode(pGb.xy);
+                    let NdotP = max(0.0, dot(centerN, pN));
+                    let kW = kernelWeights[abs(dx)] * kWy;
+                    let wDepth = exp(-abs(centerDepth - pGb.w) * invDepthDenom);
+
+                    if (doDiffFilter) {
+                        let pDiff = textureLoad(inDiffColorTex, p, 0);
+                        let wDiffN = pow64Fast(NdotP);
+                        let wDiffL = exp(-abs(diffLum - luminance(pDiff.rgb)) * invSigmaDiffL);
+                        let wD = kW * wDiffN * wDepth * wDiffL;
+                        sumDiff += half3(pDiff.rgb) * half(wD);
+                        sumDiffVar += pDiff.a * (wD * wD);
+                        sumDiffW += wD;
+                    }
+
+                    if (doSpecFilter) {
+                        let pSpec = textureLoad(inSpecColorTex, p, 0);
+                        let wSpecN = pow(NdotP, specNormPow);
+                        let wSpecR = exp(-abs(centerRough - pGb.z) * specRoughScale);
+                        let wSpecL = exp(-abs(specLum - luminance(pSpec.rgb)) * invSigmaSpecL);
+                        let wS = kW * wSpecN * wDepth * wSpecR * wSpecL;
+                        sumSpec += half3(pSpec.rgb) * half(wS);
+                        sumSpecVar += pSpec.a * (wS * wS);
+                        sumSpecW += wS;
+                    }
                 }
             }
+
+            if (doDiffFilter) {
+                let invDW = 1.0 / max(sumDiffW, 1e-6);
+                filteredDiff = vec4<f32>(vec3<f32>(sumDiff) * invDW, sumDiffVar * invDW * invDW);
+            }
+            if (doSpecFilter) {
+                let invSW = 1.0 / max(sumSpecW, 1e-6);
+                filteredSpec = vec4<f32>(vec3<f32>(sumSpec) * invSW, sumSpecVar * invSW * invSW);
+            }
         }
-
-        let invDW = 1.0 / max(sumDiffW, 1e-6);
-        filteredDiff = vec4<f32>(sumDiff * invDW, sumDiffVar * invDW * invDW);
-
-        let invSW = 1.0 / max(sumSpecW, 1e-6);
-        filteredSpec = vec4<f32>(sumSpec * invSW, sumSpecVar * invSW * invSW);
     }
 
     textureStore(outDiffColorTex, coord, filteredDiff);

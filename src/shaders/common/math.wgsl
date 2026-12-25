@@ -130,3 +130,24 @@ fn reconstructWorldPos(uv : vec2<f32>, ndcDepth : f32, invViewProj : mat4x4<f32>
 fn srgbToLinear(c : vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
+
+// 2D Morton Z-order pixel mapping inside an (8, 4, 1) 32-thread workgroup:
+// packs threads 0..15 into the left 4x4 tile and 16..31 into the right 4x4 tile
+// so SIMD16/32 subgroups trace spatially coherent rays with higher L1 cache hit rates.
+fn mortonTile8x4(localIdx : u32) -> vec2<u32> {
+    let quad = localIdx >> 4u;
+    let sub = localIdx & 15u;
+    let x = ((sub & 1u) | ((sub & 4u) >> 1u)) + (quad << 2u);
+    let y = ((sub & 2u) >> 1u) | ((sub & 8u) >> 2u);
+    return vec2<u32>(x, y);
+}
+
+// Exact x^64 via 6 squarings, avoiding expensive transcendental SFU pow() in À-Trous loops.
+fn pow64Fast(x : f32) -> f32 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let x8 = x4 * x4;
+    let x16 = x8 * x8;
+    let x32 = x16 * x16;
+    return x32 * x32;
+}

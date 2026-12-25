@@ -1,5 +1,5 @@
 // ============================================================================
-// Ray-AABB Slab Test & Möller-Trumbore Ray-Triangle Intersection
+// Ray-AABB Slab Test & Pre-Packed Möller-Trumbore Ray-Triangle Intersection
 // ============================================================================
 
 // Branchless Kay-Kajiya slab ray-AABB test returning entry distance `tNear` on hit,
@@ -27,14 +27,14 @@ struct TriHit {
     hit : bool,
 };
 
-// Möller-Trumbore ray-triangle intersection returning barycentric coordinates `(u, v)`
-// where vertex weights are `(1 - u - v, u, v)` and hit distance `t` in `[tMin, tMax)`.
-fn intersectTriangle(
+// Möller-Trumbore ray-triangle intersection using precomputed edges `(v0, e1, e2)`
+// loaded from `triAccelTex`, avoiding 6 scattered buffer reads & 6 edge subtractions.
+fn intersectTrianglePrepacked(
     rayOrigin : vec3<f32>,
     rayDir : vec3<f32>,
     v0 : vec3<f32>,
-    v1 : vec3<f32>,
-    v2 : vec3<f32>,
+    e1 : vec3<f32>,
+    e2 : vec3<f32>,
     tMin : f32,
     tMax : f32
 ) -> TriHit {
@@ -44,8 +44,6 @@ fn intersectTriangle(
     out.u = 0.0;
     out.v = 0.0;
 
-    let e1 = v1 - v0;
-    let e2 = v2 - v0;
     let pvec = cross(rayDir, e2);
     let det = dot(e1, pvec);
     if (abs(det) < 1e-8) {
@@ -75,4 +73,34 @@ fn intersectTriangle(
     out.v = v;
     out.hit = true;
     return out;
+}
+
+// Fast boolean early-exit Möller-Trumbore test for shadow visibility rays.
+fn intersectTriangleAnyHitPrepacked(
+    rayOrigin : vec3<f32>,
+    rayDir : vec3<f32>,
+    v0 : vec3<f32>,
+    e1 : vec3<f32>,
+    e2 : vec3<f32>,
+    tMin : f32,
+    tMax : f32
+) -> bool {
+    let pvec = cross(rayDir, e2);
+    let det = dot(e1, pvec);
+    if (abs(det) < 1e-8) {
+        return false;
+    }
+    let invDet = 1.0 / det;
+    let tvec = rayOrigin - v0;
+    let u = dot(tvec, pvec) * invDet;
+    if (u < 0.0 || u > 1.0) {
+        return false;
+    }
+    let qvec = cross(tvec, e1);
+    let v = dot(rayDir, qvec) * invDet;
+    if (v < 0.0 || u + v > 1.0) {
+        return false;
+    }
+    let t = dot(e2, qvec) * invDet;
+    return t >= tMin && t < tMax;
 }

@@ -1,4 +1,5 @@
 import {
+  BVH_CHILD_EMPTY,
   BVH_NODE_STRIDE_BYTES,
   BVH_NODE_WORDS,
   MAX_TLAS_NODES,
@@ -19,31 +20,35 @@ export interface TlasInstanceInput {
 export interface TlasBuildResult {
   readonly nodesBuffer: ArrayBuffer;
   readonly nodeCount: number;
-  /** Reordered instance slot indices referenced by TLAS leaf nodes. */
+  /** Reordered instance slot indices referenced by TLAS inline leaves. */
   readonly leafInstanceOrder: Uint32Array;
 }
 
+interface TlasChildSlot {
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
+  indexOrSlot: number;
+  /** 0 = interior TLAS node, 1 = inline instance leaf, BVH_CHILD_EMPTY = empty */
+  count: number;
+}
+
 /**
- * Builds a fast Top-Level Acceleration Structure (TLAS) over active scene
- * instance AABBs using midpoint centroid partitioning along the longest axis.
- * Each leaf stores exactly 1 instance (`triCount = 1`, `leftOrFirst = instanceSlot`)
- * so WGSL TLAS traversal indexes `instances[node.leftOrFirst]` directly without
- * an extra indirection buffer.
- *
- * @param instances - Active visible primitive instances and their world AABBs.
- * @returns Packed 32-byte TLAS node buffer ready to write into `[0..MAX_TLAS_NODES)`.
+ * Builds a 64-byte Aila-Laine Dual-Child Top-Level Acceleration Structure (TLAS)
+ * over active scene instance AABBs. Each leaf instance is inlined directly into
+ * its parent's child slot (`count = 1`, `indexOrSlot = instanceSlot`), cutting
+ * TLAS node fetches in half and matching `BlasBuilder`'s unified `BvhNode` format.
  */
 export function buildTlas(instances: readonly TlasInstanceInput[]): TlasBuildResult {
   const count = instances.length;
   if (count === 0) {
     const emptyBuf = new ArrayBuffer(BVH_NODE_STRIDE_BYTES);
-    const f32 = new Float32Array(emptyBuf);
-    f32[0] = 0;
-    f32[1] = 0;
-    f32[2] = 0;
-    f32[4] = 0;
-    f32[5] = 0;
-    f32[6] = 0;
+    const u32 = new Uint32Array(emptyBuf);
+    u32[7] = BVH_CHILD_EMPTY;
+    u32[15] = BVH_CHILD_EMPTY;
     return {
       nodesBuffer: emptyBuf,
       nodeCount: 1,
@@ -51,11 +56,11 @@ export function buildTlas(instances: readonly TlasInstanceInput[]): TlasBuildRes
     };
   }
 
-  const maxNodes = Math.min(MAX_TLAS_NODES, Math.max(2, count * 2));
+  const maxNodes = Math.min(MAX_TLAS_NODES, Math.max(2, count + 1));
   const rawBuffer = new ArrayBuffer(maxNodes * BVH_NODE_STRIDE_BYTES);
   const nodeF32 = new Float32Array(rawBuffer);
   const nodeU32 = new Uint32Array(rawBuffer);
-  let nodesUsed = 1;
+  let nodesUsed = 0;
 
   const order = new Uint32Array(count);
   const centX = new Float32Array(count);
@@ -70,7 +75,30 @@ export function buildTlas(instances: readonly TlasInstanceInput[]): TlasBuildRes
     centZ[i] = (b.minZ + b.maxZ) * 0.5;
   }
 
-  const writeNodeBounds = (nodeIdx: number, first: number, span: number): void => {
+  const writePairNode = (nodeIdx: number, c0: TlasChildSlot, c1: TlasChildSlot): void => {
+    const base = nodeIdx * BVH_NODE_WORDS;
+    nodeF32[base] = c0.minX;
+    nodeF32[base + 1] = c0.minY;
+    nodeF32[base + 2] = c0.minZ;
+    nodeU32[base + 3] = c0.indexOrSlot >>> 0;
+
+    nodeF32[base + 4] = c0.maxX;
+    nodeF32[base + 5] = c0.maxY;
+    nodeF32[base + 6] = c0.maxZ;
+    nodeU32[base + 7] = c0.count >>> 0;
+
+    nodeF32[base + 8] = c1.minX;
+    nodeF32[base + 9] = c1.minY;
+    nodeF32[base + 10] = c1.minZ;
+    nodeU32[base + 11] = c1.indexOrSlot >>> 0;
+
+    nodeF32[base + 12] = c1.maxX;
+    nodeF32[base + 13] = c1.maxY;
+    nodeF32[base + 14] = c1.maxZ;
+    nodeU32[base + 15] = c1.count >>> 0;
+  };
+
+  const buildSubtree = (first: number, span: number): TlasChildSlot => {
     let mnX = Infinity;
     let mnY = Infinity;
     let mnZ = Infinity;
@@ -89,27 +117,18 @@ export function buildTlas(instances: readonly TlasInstanceInput[]): TlasBuildRes
       if (b.maxZ > mxZ) mxZ = b.maxZ;
     }
 
-    const base = nodeIdx * BVH_NODE_WORDS;
-    nodeF32[base] = mnX;
-    nodeF32[base + 1] = mnY;
-    nodeF32[base + 2] = mnZ;
-    nodeF32[base + 4] = mxX;
-    nodeF32[base + 5] = mxY;
-    nodeF32[base + 6] = mxZ;
-
-    if (span === 1) {
+    if (span <= 1 || nodesUsed >= maxNodes) {
       const idx = order[first] ?? 0;
-      nodeU32[base + 3] = instances[idx]!.instanceSlot >>> 0;
-      nodeU32[base + 7] = 1;
-    } else {
-      nodeU32[base + 3] = 0;
-      nodeU32[base + 7] = span;
-    }
-  };
-
-  const subdivide = (nodeIdx: number, first: number, span: number): void => {
-    if (span <= 1 || nodesUsed + 2 > maxNodes) {
-      return;
+      return {
+        minX: mnX,
+        minY: mnY,
+        minZ: mnZ,
+        maxX: mxX,
+        maxY: mxY,
+        maxZ: mxZ,
+        indexOrSlot: instances[idx]!.instanceSlot >>> 0,
+        count: 1,
+      };
     }
 
     let cMinX = Infinity;
@@ -163,23 +182,37 @@ export function buildTlas(instances: readonly TlasInstanceInput[]): TlasBuildRes
       leftSpan = Math.floor(span / 2);
     }
 
-    const leftChild = nodesUsed;
-    const rightChild = nodesUsed + 1;
-    nodesUsed += 2;
+    const myNodeIdx = nodesUsed++;
+    const c0 = buildSubtree(first, leftSpan);
+    const c1 = buildSubtree(first + leftSpan, span - leftSpan);
+    writePairNode(myNodeIdx, c0, c1);
 
-    const base = nodeIdx * BVH_NODE_WORDS;
-    nodeU32[base + 3] = leftChild;
-    nodeU32[base + 7] = 0;
-
-    writeNodeBounds(leftChild, first, leftSpan);
-    writeNodeBounds(rightChild, first + leftSpan, span - leftSpan);
-
-    subdivide(leftChild, first, leftSpan);
-    subdivide(rightChild, first + leftSpan, span - leftSpan);
+    return {
+      minX: mnX,
+      minY: mnY,
+      minZ: mnZ,
+      maxX: mxX,
+      maxY: mxY,
+      maxZ: mxZ,
+      indexOrSlot: myNodeIdx,
+      count: 0,
+    };
   };
 
-  writeNodeBounds(0, 0, count);
-  subdivide(0, 0, count);
+  const rootSlot = buildSubtree(0, count);
+  if (rootSlot.count > 0) {
+    nodesUsed = 1;
+    writePairNode(0, rootSlot, {
+      minX: 0,
+      minY: 0,
+      minZ: 0,
+      maxX: 0,
+      maxY: 0,
+      maxZ: 0,
+      indexOrSlot: 0,
+      count: BVH_CHILD_EMPTY,
+    });
+  }
 
   const leafInstanceOrder = new Uint32Array(count);
   for (let i = 0; i < count; i++) {

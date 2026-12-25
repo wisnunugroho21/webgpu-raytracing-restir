@@ -1,7 +1,7 @@
 // ============================================================================
 // Pass 7: HDR Temporal Anti-Aliasing (5-Tap Catmull-Rom + 3x3 YCoCg Variance Clamp)
-// Resolves 16-phase Halton jitter into supersampled geometric silhouettes while
-// preventing ghosting via YCoCg neighborhood variance clipping & Karis weighting.
+// Uses a 10x10 workgroup shared-memory tile cache (5.7x fewer global texture loads)
+// and hardware `f16` (`half`/`half3`) specialization when supported.
 // ============================================================================
 
 #include "../common/types.wgsl"
@@ -22,6 +22,9 @@
 @group(2) @binding(0) var currHdrTex : texture_2d<f32>;
 @group(2) @binding(1) var prevTaaTex : texture_2d<f32>;
 @group(2) @binding(2) var outTaaTex : texture_storage_2d<rgba16float, write>;
+
+// 10x10 cooperative tile cache: xyz = Karis-compressed YCoCg, w = linear view depth (1,600 B)
+var<workgroup> sharedYccDepth : array<vec4<f32>, 100>;
 
 fn rgbToYCoCg(c : vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
@@ -64,20 +67,41 @@ fn sampleHistoryCatmullRom(uv : vec2<f32>, texSize : vec2<f32>) -> vec3<f32> {
     let tc3 = clamp((texPos1 + 2.0) * invSize, minUv, maxUv);
     let tc12 = clamp((texPos1 + offset12) * invSize, minUv, maxUv);
 
-    let s0 = textureSampleLevel(prevTaaTex, linearSampler, vec2<f32>(tc12.x, tc0.y), 0.0).rgb * (w12.x * w0.y);
-    let s1 = textureSampleLevel(prevTaaTex, linearSampler, vec2<f32>(tc0.x, tc12.y), 0.0).rgb * (w0.x * w12.y);
-    let s2 = textureSampleLevel(prevTaaTex, linearSampler, vec2<f32>(tc12.x, tc12.y), 0.0).rgb * (w12.x * w12.y);
-    let s3 = textureSampleLevel(prevTaaTex, linearSampler, vec2<f32>(tc3.x, tc12.y), 0.0).rgb * (w3.x * w12.y);
-    let s4 = textureSampleLevel(prevTaaTex, linearSampler, vec2<f32>(tc12.x, tc3.y), 0.0).rgb * (w12.x * w3.y);
+    let s0 = half3(textureSampleLevel(prevTaaTex, linearSampler, vec2<f32>(tc12.x, tc0.y), 0.0).rgb) * half(w12.x * w0.y);
+    let s1 = half3(textureSampleLevel(prevTaaTex, linearSampler, vec2<f32>(tc0.x, tc12.y), 0.0).rgb) * half(w0.x * w12.y);
+    let s2 = half3(textureSampleLevel(prevTaaTex, linearSampler, vec2<f32>(tc12.x, tc12.y), 0.0).rgb) * half(w12.x * w12.y);
+    let s3 = half3(textureSampleLevel(prevTaaTex, linearSampler, vec2<f32>(tc3.x, tc12.y), 0.0).rgb) * half(w3.x * w12.y);
+    let s4 = half3(textureSampleLevel(prevTaaTex, linearSampler, vec2<f32>(tc12.x, tc3.y), 0.0).rgb) * half(w12.x * w3.y);
 
     let totalW = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    return max((s0 + s1 + s2 + s3 + s4) / max(totalW, 1e-5), vec3<f32>(0.0));
+    return max(vec3<f32>(s0 + s1 + s2 + s3 + s4) / max(totalW, 1e-5), vec3<f32>(0.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid : vec3<u32>,
+    @builtin(workgroup_id) wgId : vec3<u32>,
+    @builtin(local_invocation_id) lid : vec3<u32>,
+    @builtin(local_invocation_index) localIdx : u32
+) {
     let width = frame.resolution_frame_accum.x;
     let height = frame.resolution_frame_accum.y;
+    let maxCoord = vec2<i32>(i32(width) - 1, i32(height) - 1);
+    let tileOrigin = vec2<i32>(i32(wgId.x * 8u) - 1, i32(wgId.y * 8u) - 1);
+
+    // Cooperatively load the 10x10 neighborhood tile into workgroup shared memory
+    // unconditionally before any per-thread early-out to preserve barrier uniformity.
+    for (var idx : u32 = localIdx; idx < 100u; idx = idx + 64u) {
+        let tx = i32(idx % 10u);
+        let ty = i32(idx / 10u);
+        let sampleCoord = clamp(tileOrigin + vec2<i32>(tx, ty), vec2<i32>(0), maxCoord);
+        let sRgb = sanitizeRadiance(textureLoad(currHdrTex, sampleCoord, 0).rgb);
+        let sYcc = rgbToYCoCg(karisCompress(sRgb));
+        let d = textureLoad(gbNormalRoughDepth, sampleCoord, 0).w;
+        sharedYccDepth[idx] = vec4<f32>(sYcc, d);
+    }
+    workgroupBarrier();
+
     if (gid.x >= width || gid.y >= height) {
         return;
     }
@@ -92,24 +116,26 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
         return;
     }
 
-    // Pick closest-depth pixel in 3x3 neighborhood for dilated silhouette motion vectors
+    // Read 3x3 neighborhood directly from on-chip shared memory (zero extra texture loads!)
+    let cx = i32(lid.x) + 1;
+    let cy = i32(lid.y) + 1;
     var bestCoord = coord;
     var bestDepth : f32 = 1e20;
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
 
     for (var dy : i32 = -1; dy <= 1; dy = dy + 1) {
+        let rowOff = (cy + dy) * 10 + cx;
         for (var dx : i32 = -1; dx <= 1; dx = dx + 1) {
-            let p = clamp(coord + vec2<i32>(dx, dy), vec2<i32>(0), vec2<i32>(i32(width) - 1, i32(height) - 1));
-            let sRgb = sanitizeRadiance(textureLoad(currHdrTex, p, 0).rgb);
-            let sYcc = rgbToYCoCg(karisCompress(sRgb));
+            let entry = sharedYccDepth[rowOff + dx];
+            let sYcc = entry.xyz;
             m1 += sYcc;
             m2 += sYcc * sYcc;
 
-            let d = textureLoad(gbNormalRoughDepth, p, 0).w;
+            let d = entry.w;
             if (d > 0.0 && d < bestDepth) {
                 bestDepth = d;
-                bestCoord = p;
+                bestCoord = clamp(coord + vec2<i32>(dx, dy), vec2<i32>(0), maxCoord);
             }
         }
     }
@@ -133,11 +159,10 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     let histRaw = sanitizeRadiance(sampleHistoryCatmullRom(prevUv, resF));
     let histYcc = clamp(rgbToYCoCg(karisCompress(histRaw)), boxMin, boxMax);
-    let currYcc = rgbToYCoCg(karisCompress(currRaw));
+    let currYcc = sharedYccDepth[cy * 10 + cx].xyz;
 
     let histBlend = clamp(frame.lightPower_quality.w, 0.0, 0.94);
     let motionSpeed = length(motion * resF);
-    // Reduce history weight slightly on fast sub-pixel motion to avoid smearing
     let adaptiveBlend = mix(histBlend, min(histBlend, 0.72), clamp(motionSpeed * 0.08, 0.0, 1.0));
     let resolvedYcc = mix(currYcc, histYcc, adaptiveBlend);
     let resolvedHdr = sanitizeRadiance(karisExpand(yCoCgToRgb(resolvedYcc)));

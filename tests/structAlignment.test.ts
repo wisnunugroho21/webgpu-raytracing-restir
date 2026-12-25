@@ -32,7 +32,7 @@ describe('GPU Struct Byte Alignment & WGSL Bundling', () => {
     }
 
     expect(STRUCT_FIELD_OFFSETS.PathReservoir.byteSize).toBe(64);
-    expect(STRUCT_FIELD_OFFSETS.BvhNode.byteSize).toBe(32);
+    expect(STRUCT_FIELD_OFFSETS.BvhNode.byteSize).toBe(64);
     expect(STRUCT_FIELD_OFFSETS.FrameUniforms.byteSize).toBe(512);
   });
 
@@ -85,6 +85,7 @@ describe('GPU Struct Byte Alignment & WGSL Bundling', () => {
       triCount: 42,
       instanceId: 9,
       flags: 1,
+      triAccelOffset: 1234,
     });
 
     const f32 = new Float32Array(buf);
@@ -98,6 +99,7 @@ describe('GPU Struct Byte Alignment & WGSL Bundling', () => {
     expect(u32[51]).toBe(7);
     expect(u32[52]).toBe(42);
     expect(u32[53]).toBe(9);
+    expect(u32[55]).toBe(1234);
   });
 
   it('resolves all #include directives cleanly across every WGSL entry shader', () => {
@@ -106,7 +108,9 @@ describe('GPU Struct Byte Alignment & WGSL Bundling', () => {
       'src/shaders/restir/direct_light.wgsl',
       'src/shaders/restir/pt_initial.wgsl',
       'src/shaders/restir/pt_temporal.wgsl',
-      'src/shaders/restir/pt_spatial.wgsl',
+      'src/shaders/restir/pt_spatial_classify.wgsl',
+      'src/shaders/restir/pt_spatial_fast.wgsl',
+      'src/shaders/restir/pt_spatial_heavy.wgsl',
       'src/shaders/denoise/temporal_accum.wgsl',
       'src/shaders/denoise/atrous.wgsl',
       'src/shaders/post/taa_resolve.wgsl',

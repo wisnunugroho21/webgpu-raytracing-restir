@@ -77,6 +77,11 @@ export function createSharedBindGroupLayouts(device: GPUDevice): SharedLayouts {
         visibility: allStages,
         texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
       },
+      {
+        binding: 11,
+        visibility: allStages,
+        texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+      },
     ],
   });
 
@@ -169,6 +174,7 @@ export function createSceneBindGroup(
       { binding: 8, resource: scene.textureTiers.getTierView(2) },
       { binding: 9, resource: scene.lights.environmentView },
       { binding: 10, resource: scene.lights.environmentAliasView },
+      { binding: 11, resource: scene.triAccelAtlas.view },
     ],
   });
 }

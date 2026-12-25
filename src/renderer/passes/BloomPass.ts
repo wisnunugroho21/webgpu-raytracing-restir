@@ -101,8 +101,14 @@ export class BloomPass implements RenderPassNode {
       ],
     });
 
-    const downMod = cache.getOrCreateShaderModule('BloomDownsample', bloomDownWgsl);
-    const upMod = cache.getOrCreateShaderModule('BloomUpsample', bloomUpWgsl);
+    const downMod = cache.getOrCreateHalfSpecializedShaderModule(
+      'BloomDownsample',
+      bloomDownWgsl
+    );
+    const upMod = cache.getOrCreateHalfSpecializedShaderModule(
+      'BloomUpsample',
+      bloomUpWgsl
+    );
 
     const downPipeline = await cache.getOrCreateComputePipeline('BloomDownsample', {
       label: 'Pipeline-BloomDownsample',

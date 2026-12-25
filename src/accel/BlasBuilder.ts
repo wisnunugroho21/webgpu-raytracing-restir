@@ -1,4 +1,5 @@
 import {
+  BVH_CHILD_EMPTY,
   BVH_NODE_STRIDE_BYTES,
   BVH_NODE_WORDS,
   PACKED_VERTEX_FLOATS,
@@ -6,35 +7,47 @@ import {
 import type { Aabb } from './BvhTypes';
 
 /** Number of histogram bins evaluated per axis during binned SAH split search. */
-const SAH_BIN_COUNT = 16;
+const SAH_BIN_COUNT = 32;
+/** Nodes with at most this many triangles use exact sorted-centroid SAH sweep. */
+const EXACT_SAH_THRESHOLD = 16;
 /** Stop subdividing once a leaf holds at most this many triangles. */
-const MAX_LEAF_TRIANGLES = 4;
+const MAX_LEAF_TRIANGLES = 2;
 /** Relative SAH traversal vs. ray-triangle intersection cost weights. */
 const TRAVERSAL_COST = 1.0;
-const INTERSECTION_COST = 1.5;
+const INTERSECTION_COST = 1.4;
 
 /**
  * Output of CPU/Worker Bottom-Level Acceleration Structure construction.
  */
 export interface BlasBuildResult {
-  /** Packed 32-byte BvhNode array (local indices; add blasRootOffset when uploading). */
+  /** Packed 64-byte Aila-Laine Dual-Child `BvhNode` array (local child indices). */
   readonly nodesBuffer: ArrayBuffer;
   readonly nodeCount: number;
-  /** Reordered triangle indices so BVH leaf nodes reference contiguous index spans. */
+  /** Reordered triangle indices so BVH leaves reference contiguous index & TriAccel spans. */
   readonly reorderedIndices: Uint32Array;
   readonly localBounds: Aabb;
 }
 
+interface ChildSlot {
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
+  indexOrFirst: number;
+  /** 0 = interior node index, > 0 = inline leaf triCount, BVH_CHILD_EMPTY = empty */
+  count: number;
+}
+
 /**
- * Builds a 16-bin Surface Area Heuristic (SAH) Bottom-Level Acceleration Structure
- * (BLAS) over a single mesh's triangles. Reorders triangle indices so each leaf
- * references a contiguous index slice, maximizing cache locality during WGSL traversal.
+ * Builds a 32-bin SAH (with exact sorted-centroid SAH for small nodes `<= 16`)
+ * Bottom-Level Acceleration Structure packed directly into 64-byte Aila-Laine
+ * Dual-Child `BvhNode` records. Leaves are stored inline inside their parent's
+ * child slots so GPU traversal fetches both child AABBs in one 64-byte load and
+ * executes zero leaf-node memory fetches.
  *
  * Deliberately uses flat typed-array mutations internally for zero-GC build speed.
- *
- * @param packedVertices - 48-byte-strided `PackedVertex` float buffer.
- * @param indices - Raw triangle index buffer (3 indices per triangle).
- * @returns Relocatable 32-byte `BvhNode` array, reordered indices, and local AABB.
  */
 export function buildBlas(
   packedVertices: Float32Array,
@@ -43,6 +56,9 @@ export function buildBlas(
   const triCount = Math.floor(indices.length / 3);
   if (triCount === 0) {
     const emptyNodes = new ArrayBuffer(BVH_NODE_STRIDE_BYTES);
+    const u32 = new Uint32Array(emptyNodes);
+    u32[7] = BVH_CHILD_EMPTY;
+    u32[15] = BVH_CHILD_EMPTY;
     return {
       nodesBuffer: emptyNodes,
       nodeCount: 1,
@@ -51,7 +67,6 @@ export function buildBlas(
     };
   }
 
-  // Precompute per-triangle AABBs and centroids for O(N) SAH binning
   const triMinX = new Float32Array(triCount);
   const triMinY = new Float32Array(triCount);
   const triMinZ = new Float32Array(triCount);
@@ -98,13 +113,14 @@ export function buildBlas(
     triCentZ[t] = (mnZ + mxZ) * 0.5;
   }
 
-  const maxNodes = Math.max(2, triCount * 2);
+  // Max interior nodes in a binary tree with N triangles is N (<= triCount + 1)
+  const maxNodes = Math.max(2, triCount + 1);
   const rawBuffer = new ArrayBuffer(maxNodes * BVH_NODE_STRIDE_BYTES);
   const nodeF32 = new Float32Array(rawBuffer);
   const nodeU32 = new Uint32Array(rawBuffer);
-  let nodesUsed = 1; // Root node at index 0
+  let nodesUsed = 0;
 
-  // Scratch bin arrays reused across recursive subdivisions
+  // Scratch bin arrays for 32-bin SAH
   const binCount = new Int32Array(SAH_BIN_COUNT);
   const binMinX = new Float32Array(SAH_BIN_COUNT);
   const binMinY = new Float32Array(SAH_BIN_COUNT);
@@ -117,7 +133,16 @@ export function buildBlas(
   const rightArea = new Float32Array(SAH_BIN_COUNT - 1);
   const rightCount = new Int32Array(SAH_BIN_COUNT - 1);
 
-  const computeNodeBounds = (nodeIdx: number, first: number, count: number): number => {
+  // Scratch arrays for exact sorted-centroid SAH on small spans (<= 16 triangles)
+  const exactIds = new Uint32Array(EXACT_SAH_THRESHOLD);
+  const exactRightArea = new Float32Array(EXACT_SAH_THRESHOLD);
+
+  const EPS = 1e-5;
+
+  const computeSpanBounds = (
+    first: number,
+    count: number
+  ): { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number; area: number } => {
     let mnX = Infinity;
     let mnY = Infinity;
     let mnZ = Infinity;
@@ -141,29 +166,151 @@ export function buildBlas(
       if (tMxZ > mxZ) mxZ = tMxZ;
     }
 
-    const base = nodeIdx * BVH_NODE_WORDS;
-    const EPS = 1e-5;
-    nodeF32[base] = mnX - EPS;
-    nodeF32[base + 1] = mnY - EPS;
-    nodeF32[base + 2] = mnZ - EPS;
-    nodeU32[base + 3] = first;
-    nodeF32[base + 4] = mxX + EPS;
-    nodeF32[base + 5] = mxY + EPS;
-    nodeF32[base + 6] = mxZ + EPS;
-    nodeU32[base + 7] = count;
-
     const ex = Math.max(0, mxX - mnX);
     const ey = Math.max(0, mxY - mnY);
     const ez = Math.max(0, mxZ - mnZ);
-    return 2.0 * (ex * ey + ey * ez + ez * ex);
+    return {
+      minX: mnX - EPS,
+      minY: mnY - EPS,
+      minZ: mnZ - EPS,
+      maxX: mxX + EPS,
+      maxY: mxY + EPS,
+      maxZ: mxZ + EPS,
+      area: 2.0 * (ex * ey + ey * ez + ez * ex),
+    };
   };
 
-  // Recursive top-down SAH partitioner; right child is always stored at leftChildIdx + 1
-  const subdivide = (nodeIdx: number, first: number, count: number, parentArea: number): void => {
+  const writePairNode = (nodeIdx: number, c0: ChildSlot, c1: ChildSlot): void => {
+    const base = nodeIdx * BVH_NODE_WORDS;
+    nodeF32[base] = c0.minX;
+    nodeF32[base + 1] = c0.minY;
+    nodeF32[base + 2] = c0.minZ;
+    nodeU32[base + 3] = c0.indexOrFirst >>> 0;
+
+    nodeF32[base + 4] = c0.maxX;
+    nodeF32[base + 5] = c0.maxY;
+    nodeF32[base + 6] = c0.maxZ;
+    nodeU32[base + 7] = c0.count >>> 0;
+
+    nodeF32[base + 8] = c1.minX;
+    nodeF32[base + 9] = c1.minY;
+    nodeF32[base + 10] = c1.minZ;
+    nodeU32[base + 11] = c1.indexOrFirst >>> 0;
+
+    nodeF32[base + 12] = c1.maxX;
+    nodeF32[base + 13] = c1.maxY;
+    nodeF32[base + 14] = c1.maxZ;
+    nodeU32[base + 15] = c1.count >>> 0;
+  };
+
+  const findPartition = (first: number, count: number, parentArea: number): number => {
     if (count <= MAX_LEAF_TRIANGLES) {
-      return;
+      return 0;
     }
 
+    const invParentArea = parentArea > 1e-8 ? 1.0 / parentArea : 1.0;
+
+    // Exact sorted-centroid SAH sweep for small spans (provably optimal splits!)
+    if (count <= EXACT_SAH_THRESHOLD) {
+      let bestCost = count * INTERSECTION_COST;
+      let bestAxis = -1;
+      let bestLeftCount = 0;
+
+      for (let axis = 0; axis < 3; axis++) {
+        const centroids = axis === 0 ? triCentX : axis === 1 ? triCentY : triCentZ;
+        for (let i = 0; i < count; i++) {
+          exactIds[i] = triOrder[first + i] ?? 0;
+        }
+        // Insertion sort on <= 16 elements (zero allocation)
+        for (let i = 1; i < count; i++) {
+          const key = exactIds[i]!;
+          const keyC = centroids[key] ?? 0;
+          let j = i - 1;
+          while (j >= 0 && (centroids[exactIds[j]!] ?? 0) > keyC) {
+            exactIds[j + 1] = exactIds[j]!;
+            j--;
+          }
+          exactIds[j + 1] = key;
+        }
+
+        // Right-to-left suffix AABB areas
+        let rMnX = Infinity;
+        let rMnY = Infinity;
+        let rMnZ = Infinity;
+        let rMxX = -Infinity;
+        let rMxY = -Infinity;
+        let rMxZ = -Infinity;
+        for (let i = count - 1; i >= 1; i--) {
+          const t = exactIds[i]!;
+          if ((triMinX[t] ?? 0) < rMnX) rMnX = triMinX[t] ?? 0;
+          if ((triMinY[t] ?? 0) < rMnY) rMnY = triMinY[t] ?? 0;
+          if ((triMinZ[t] ?? 0) < rMnZ) rMnZ = triMinZ[t] ?? 0;
+          if ((triMaxX[t] ?? 0) > rMxX) rMxX = triMaxX[t] ?? 0;
+          if ((triMaxY[t] ?? 0) > rMxY) rMxY = triMaxY[t] ?? 0;
+          if ((triMaxZ[t] ?? 0) > rMxZ) rMxZ = triMaxZ[t] ?? 0;
+          const ex = Math.max(0, rMxX - rMnX);
+          const ey = Math.max(0, rMxY - rMnY);
+          const ez = Math.max(0, rMxZ - rMnZ);
+          exactRightArea[i] = 2.0 * (ex * ey + ey * ez + ez * ex);
+        }
+
+        // Left-to-right prefix sweep
+        let lMnX = Infinity;
+        let lMnY = Infinity;
+        let lMnZ = Infinity;
+        let lMxX = -Infinity;
+        let lMxY = -Infinity;
+        let lMxZ = -Infinity;
+        for (let i = 0; i < count - 1; i++) {
+          const t = exactIds[i]!;
+          if ((triMinX[t] ?? 0) < lMnX) lMnX = triMinX[t] ?? 0;
+          if ((triMinY[t] ?? 0) < lMnY) lMnY = triMinY[t] ?? 0;
+          if ((triMinZ[t] ?? 0) < lMnZ) lMnZ = triMinZ[t] ?? 0;
+          if ((triMaxX[t] ?? 0) > lMxX) lMxX = triMaxX[t] ?? 0;
+          if ((triMaxY[t] ?? 0) > lMxY) lMxY = triMaxY[t] ?? 0;
+          if ((triMaxZ[t] ?? 0) > lMxZ) lMxZ = triMaxZ[t] ?? 0;
+          const ex = Math.max(0, lMxX - lMnX);
+          const ey = Math.max(0, lMxY - lMnY);
+          const ez = Math.max(0, lMxZ - lMnZ);
+          const lArea = 2.0 * (ex * ey + ey * ez + ez * ex);
+
+          const lc = i + 1;
+          const rc = count - lc;
+          const cost =
+            TRAVERSAL_COST +
+            INTERSECTION_COST * ((lc * lArea + rc * (exactRightArea[lc] ?? 0)) * invParentArea);
+          if (cost < bestCost) {
+            bestCost = cost;
+            bestAxis = axis;
+            bestLeftCount = lc;
+          }
+        }
+      }
+
+      if (bestAxis === -1) {
+        if (count <= 4) {
+          return 0;
+        }
+        bestAxis = 0;
+        bestLeftCount = Math.floor(count / 2);
+      }
+
+      // Materialize winning axis sort back into triOrder[first..first+count)
+      const centroids = bestAxis === 0 ? triCentX : bestAxis === 1 ? triCentY : triCentZ;
+      for (let i = 1; i < count; i++) {
+        const key = triOrder[first + i]!;
+        const keyC = centroids[key] ?? 0;
+        let j = i - 1;
+        while (j >= 0 && (centroids[triOrder[first + j]!] ?? 0) > keyC) {
+          triOrder[first + j + 1] = triOrder[first + j]!;
+          j--;
+        }
+        triOrder[first + j + 1] = key;
+      }
+      return bestLeftCount;
+    }
+
+    // 32-bin SAH sweep for larger spans
     let cMinX = Infinity;
     let cMinY = Infinity;
     let cMinZ = Infinity;
@@ -230,7 +377,6 @@ export function buildBlas(
         if (tMxZ > (binMaxZ[binIdx] ?? -Infinity)) binMaxZ[binIdx] = tMxZ;
       }
 
-      // Sweep left-to-right
       let lMnX = Infinity;
       let lMnY = Infinity;
       let lMnZ = Infinity;
@@ -261,7 +407,6 @@ export function buildBlas(
         }
       }
 
-      // Sweep right-to-left
       let rMnX = Infinity;
       let rMnY = Infinity;
       let rMnZ = Infinity;
@@ -293,7 +438,6 @@ export function buildBlas(
         }
       }
 
-      const invParentArea = parentArea > 1e-8 ? 1.0 / parentArea : 1.0;
       const binWidth = extent / SAH_BIN_COUNT;
       for (let s = 0; s < SAH_BIN_COUNT - 1; s++) {
         const lc = leftCount[s] ?? 0;
@@ -314,10 +458,6 @@ export function buildBlas(
     }
 
     if (bestAxis === -1) {
-      // Fallback median split when leaf exceeds max reasonable count
-      if (count <= MAX_LEAF_TRIANGLES * 2) {
-        return;
-      }
       const ex = cMaxX - cMinX;
       const ey = cMaxY - cMinY;
       const ez = cMaxZ - cMinZ;
@@ -346,29 +486,63 @@ export function buildBlas(
     if (leftTriCount === 0 || leftTriCount === count) {
       leftTriCount = Math.floor(count / 2);
     }
-
-    const leftChildIdx = nodesUsed;
-    const rightChildIdx = nodesUsed + 1;
-    nodesUsed += 2;
-
-    // Mark current node as interior (triCount = 0, leftOrFirst = leftChildIdx)
-    const base = nodeIdx * BVH_NODE_WORDS;
-    nodeU32[base + 3] = leftChildIdx;
-    nodeU32[base + 7] = 0;
-
-    const lArea = computeNodeBounds(leftChildIdx, first, leftTriCount);
-    const rArea = computeNodeBounds(
-      rightChildIdx,
-      first + leftTriCount,
-      count - leftTriCount
-    );
-
-    subdivide(leftChildIdx, first, leftTriCount, lArea);
-    subdivide(rightChildIdx, first + leftTriCount, count - leftTriCount, rArea);
+    return leftTriCount;
   };
 
-  const rootArea = computeNodeBounds(0, 0, triCount);
-  subdivide(0, 0, triCount, rootArea);
+  /**
+   * Builds a subtree for `[first, first + count)` and returns its parent `ChildSlot`.
+   * Interior subtrees allocate a 64B `BvhPairNode`; leaves inline directly into the slot.
+   */
+  const buildSubtree = (first: number, count: number, depth: number): ChildSlot => {
+    const bounds = computeSpanBounds(first, count);
+    // Depth guard keeps worst-case stack <= 22 even on pathological degenerate meshes
+    const leftCountRes = depth >= 20 ? 0 : findPartition(first, count, bounds.area);
+
+    if (leftCountRes <= 0 || leftCountRes >= count || nodesUsed >= maxNodes) {
+      return {
+        minX: bounds.minX,
+        minY: bounds.minY,
+        minZ: bounds.minZ,
+        maxX: bounds.maxX,
+        maxY: bounds.maxY,
+        maxZ: bounds.maxZ,
+        indexOrFirst: first,
+        count,
+      };
+    }
+
+    const myNodeIdx = nodesUsed++;
+    const c0 = buildSubtree(first, leftCountRes, depth + 1);
+    const c1 = buildSubtree(first + leftCountRes, count - leftCountRes, depth + 1);
+    writePairNode(myNodeIdx, c0, c1);
+
+    return {
+      minX: bounds.minX,
+      minY: bounds.minY,
+      minZ: bounds.minZ,
+      maxX: bounds.maxX,
+      maxY: bounds.maxY,
+      maxZ: bounds.maxZ,
+      indexOrFirst: myNodeIdx,
+      count: 0,
+    };
+  };
+
+  const rootSlot = buildSubtree(0, triCount, 0);
+  if (rootSlot.count > 0) {
+    // Degenerate single-leaf mesh: wrap in 1 root pair node with empty c1 slot
+    nodesUsed = 1;
+    writePairNode(0, rootSlot, {
+      minX: 0,
+      minY: 0,
+      minZ: 0,
+      maxX: 0,
+      maxY: 0,
+      maxZ: 0,
+      indexOrFirst: 0,
+      count: BVH_CHILD_EMPTY,
+    });
+  }
 
   const reorderedIndices = new Uint32Array(triCount * 3);
   for (let i = 0; i < triCount; i++) {
@@ -379,12 +553,12 @@ export function buildBlas(
   }
 
   const localBounds: Aabb = {
-    minX: nodeF32[0] ?? 0,
-    minY: nodeF32[1] ?? 0,
-    minZ: nodeF32[2] ?? 0,
-    maxX: nodeF32[4] ?? 0,
-    maxY: nodeF32[5] ?? 0,
-    maxZ: nodeF32[6] ?? 0,
+    minX: rootSlot.minX,
+    minY: rootSlot.minY,
+    minZ: rootSlot.minZ,
+    maxX: rootSlot.maxX,
+    maxY: rootSlot.maxY,
+    maxZ: rootSlot.maxZ,
   };
 
   return {
@@ -396,14 +570,8 @@ export function buildBlas(
 }
 
 /**
- * Offsets all interior node child pointers in a local BLAS buffer by `blasRootOffset`
- * so the BLAS can live at any sub-allocated slice inside the unified Global BvhNodeBuffer
- * without requiring per-node offset additions during WGSL ray traversal.
- *
- * @param localNodesBuffer - Local-indexed BLAS buffer from `buildBlas()`.
- * @param nodeCount - Number of 32-byte nodes in the BLAS.
- * @param blasRootOffset - Element offset allocated in `SceneManager.bvhArena`.
- * @returns New relocated `ArrayBuffer` ready for GPU upload.
+ * Offsets all interior child pointers in a local 64-byte `BvhPairNode` BLAS buffer
+ * by `blasRootOffset` so the BLAS lives seamlessly inside the global `bvhArena`.
  */
 export function relocateBlasNodes(
   localNodesBuffer: ArrayBuffer,
@@ -415,10 +583,11 @@ export function relocateBlasNodes(
 
   for (let i = 0; i < nodeCount; i++) {
     const base = i * BVH_NODE_WORDS;
-    const triCount = u32[base + 7] ?? 0;
-    if (triCount === 0) {
-      // Interior node: shift left child index into global BvhNodeBuffer space
+    if ((u32[base + 7] ?? 0) === 0) {
       u32[base + 3] = ((u32[base + 3] ?? 0) + blasRootOffset) >>> 0;
+    }
+    if ((u32[base + 15] ?? 0) === 0) {
+      u32[base + 11] = ((u32[base + 11] ?? 0) + blasRootOffset) >>> 0;
     }
   }
 

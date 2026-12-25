@@ -66,9 +66,14 @@ export interface ViewportResources {
   readonly referenceAccumTex: readonly [GPUTexture, GPUTexture];
   readonly referenceAccumView: readonly [GPUTextureView, GPUTextureView];
 
-  // ReSTIR PT 64-byte PathReservoir ping-pong buffers
+  // ReSTIR PT 64-byte PathReservoir ping-pong buffers & 2-Queue Wavefront Spatial buffers
   readonly pathReservoirTemporalBuffers: readonly [GPUBuffer, GPUBuffer];
   readonly pathReservoirSpatialBuffers: readonly [GPUBuffer, GPUBuffer];
+  readonly spatialFastQueueTex: GPUTexture;
+  readonly spatialFastQueueView: GPUTextureView;
+  readonly spatialHeavyQueueTex: GPUTexture;
+  readonly spatialHeavyQueueView: GPUTextureView;
+  readonly spatialIndirectArgsBuffer: GPUBuffer;
 }
 
 /**
@@ -282,6 +287,27 @@ export class FrameGraph {
           GPUBufferUsage.COPY_SRC,
       });
 
+    const spatialFastQueueTex = this.device.createTexture({
+      label: 'ReSTIR-PT-SpatialFastQueue-R32U',
+      size: { width, height },
+      format: 'r32uint',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const spatialHeavyQueueTex = this.device.createTexture({
+      label: 'ReSTIR-PT-SpatialHeavyQueue-R32U',
+      size: { width, height },
+      format: 'r32uint',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const spatialIndirectArgsBuffer = this.device.createBuffer({
+      label: 'ReSTIR-PT-SpatialIndirectArgs',
+      size: 32, // 2 x (wgX, wgY, wgZ, count)
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.INDIRECT |
+        GPUBufferUsage.COPY_DST,
+    });
+
     return {
       width,
       height,
@@ -331,6 +357,11 @@ export class FrameGraph {
         createReservoirBuf('ReSTIR-PT-SpatialReservoirs-0'),
         createReservoirBuf('ReSTIR-PT-SpatialReservoirs-1'),
       ],
+      spatialFastQueueTex,
+      spatialFastQueueView: spatialFastQueueTex.createView(),
+      spatialHeavyQueueTex,
+      spatialHeavyQueueView: spatialHeavyQueueTex.createView(),
+      spatialIndirectArgsBuffer,
     };
   }
 
@@ -377,6 +408,9 @@ export class FrameGraph {
     r.pathReservoirTemporalBuffers[1].destroy();
     r.pathReservoirSpatialBuffers[0].destroy();
     r.pathReservoirSpatialBuffers[1].destroy();
+    r.spatialFastQueueTex.destroy();
+    r.spatialHeavyQueueTex.destroy();
+    r.spatialIndirectArgsBuffer.destroy();
     this.resources = null;
   }
 }

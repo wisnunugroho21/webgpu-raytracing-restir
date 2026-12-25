@@ -43,6 +43,25 @@ export class PipelineCache {
   }
 
   /**
+   * Compiles a shader module specialized with `half`/`half2`/`half3`/`half4` type
+   * aliases mapped to hardware `f16` when the adapter supports `shader-f16`, or
+   * transparently falling back to `f32` otherwise.
+   */
+  public getOrCreateHalfSpecializedShaderModule(
+    label: string,
+    code: string
+  ): GPUShaderModule {
+    const useF16 = this.device.features.has('shader-f16');
+    const header = useF16
+      ? 'enable f16;\nalias half = f16;\nalias half2 = vec2<f16>;\nalias half3 = vec3<f16>;\nalias half4 = vec4<f16>;\n'
+      : 'alias half = f32;\nalias half2 = vec2<f32>;\nalias half3 = vec3<f32>;\nalias half4 = vec4<f32>;\n';
+    return this.getOrCreateShaderModule(
+      `${label}${useF16 ? '-f16' : '-f32'}`,
+      header + code
+    );
+  }
+
+  /**
    * Asynchronously compiles a compute pipeline inside a WebGPU validation error
    * scope so bind-group or WGSL entry-point mismatches throw actionable errors.
    */

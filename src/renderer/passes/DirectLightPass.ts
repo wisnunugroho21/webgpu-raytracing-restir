@@ -105,7 +105,7 @@ export class DirectLightPass implements RenderPassNode {
     pass.setBindGroup(1, this.bindings.getSceneBindGroup());
     pass.setBindGroup(2, this.bindings.getGBufferBindGroup(ctx.currPingPong));
     pass.setBindGroup(3, this.cachedBindGroups[ctx.currPingPong]);
-    pass.dispatchWorkgroups(Math.ceil(r.width / 8), Math.ceil(r.height / 8), 1);
+    pass.dispatchWorkgroups(Math.ceil(r.width / 8), Math.ceil(r.height / 4), 1);
     pass.end();
   }
 

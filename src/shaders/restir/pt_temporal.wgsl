@@ -68,21 +68,34 @@ fn loadPrevPrimarySurface(coord : vec2<i32>, res : vec2<f32>) -> PrimarySurface 
     return s;
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+@compute @workgroup_size(8, 4, 1)
+fn main(
+    @builtin(workgroup_id) wgId : vec3<u32>,
+    @builtin(local_invocation_index) localIdx : u32
+) {
     let width = frame.resolution_frame_accum.x;
     let height = frame.resolution_frame_accum.y;
-    if (gid.x >= width || gid.y >= height) {
+    let pixel = wgId.xy * vec2<u32>(8u, 4u) + mortonTile8x4(localIdx);
+    if (pixel.x >= width || pixel.y >= height) {
         return;
     }
 
-    let enableTemporal = (frame.restirConfig.x & RESTIR_FLAG_TEMPORAL) != 0u;
-    if (!enableTemporal || frame.resolution_frame_accum.z == 0u) {
+    let flags = frame.restirConfig.x;
+    let enableTemporal = (flags & RESTIR_FLAG_TEMPORAL) != 0u;
+    if (!enableTemporal || frame.resolution_frame_accum.z == 0u || (flags & RESTIR_FLAG_REFERENCE_MODE) != 0u) {
         return;
     }
 
-    let pixelIdx = gid.y * width + gid.x;
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let debugMode = frame.restirConfig.w;
+    if (debugMode == 8u) {
+        let splitPx = i32(clamp(frame.tuningParams.y, 0.0, 1.0) * f32(width));
+        if (i32(pixel.x) + 48 < splitPx) {
+            return;
+        }
+    }
+
+    let pixelIdx = pixel.y * width + pixel.x;
+    let coord = vec2<i32>(i32(pixel.x), i32(pixel.y));
     let resF = vec2<f32>(f32(width), f32(height));
 
     let currGb = textureLoad(gbNormalRoughDepth, coord, 0);
@@ -91,7 +104,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
         return;
     }
 
-    let currUv = (vec2<f32>(gid.xy) + 0.5) / resF;
+    let currUv = (vec2<f32>(pixel) + 0.5) / resF;
     let motion = textureLoad(gbMotionMeta, coord, 0).xy;
     let prevUv = currUv - motion;
     if (prevUv.x < 0.0 || prevUv.x >= 1.0 || prevUv.y < 0.0 || prevUv.y >= 1.0) {
@@ -157,12 +170,31 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let cCurr = f32(max(1u, getPtM(currR)));
     let cPrev = f32(clampedPrevM);
 
-    var rng = initRng(gid.xy, frame.resolution_frame_accum.z, 619u);
+    var rng = initRng(pixel, frame.resolution_frame_accum.z, 619u);
     var combined = emptyPathReservoir();
+
+    // Exact stationary-surface visibility reuse: when scene geometry did not move and
+    // currSurf == prevSurf within floating-point epsilon, k == 2 reconnection segments
+    // are geometrically identical to the already-validated rays (zero bias!).
+    let sceneStatic = (flags & RESTIR_FLAG_SCENE_STATIC) != 0u;
+    let posDiff = currSurf.position - prevSurf.position;
+    let isStaticSurface =
+        sceneStatic &&
+        dot(posDiff, posDiff) < 1e-8 &&
+        dot(currSurf.normal, prevSurf.normal) > 0.9999;
+
+    let invSkipVis =
+        isStaticSurface &&
+        getPtRcType(currR) != RC_TYPE_PURE_REPLAY &&
+        getPtRcBounce(currR) == 2u;
+    let fwdSkipVis =
+        isStaticSurface &&
+        getPtRcType(prevR) != RC_TYPE_PURE_REPLAY &&
+        getPtRcBounce(prevR) == 2u;
 
     // 1. Canonical current-frame path with inverse-shift Generalized Balance MIS
     var invPrePos = prevSurf.position;
-    let invShift = shiftPath(prevSurf, currR, &invPrePos);
+    let invShift = shiftPathWithVis(prevSurf, currR, &invPrePos, invSkipVis);
     let invPdf = select(0.0, invShift.targetPdf, invShift.valid);
     let invJac = select(0.0, invShift.jacobian, invShift.valid);
     let misCurr = grisBalanceMisWeight(cCurr, currR.targetPdf, cPrev, invPdf, invJac);
@@ -180,7 +212,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     // 2. Shifted previous-frame path with forward-shift Generalized Balance MIS
     var fwdPrePos = currSurf.position;
-    let fwdShift = shiftPath(currSurf, prevR, &fwdPrePos);
+    let fwdShift = shiftPathWithVis(currSurf, prevR, &fwdPrePos, fwdSkipVis);
     if (fwdShift.valid && prevR.weightSum > 0.0) {
         let misPrev = grisBalanceMisWeight(cPrev, prevR.targetPdf, cCurr, fwdShift.targetPdf, fwdShift.jacobian);
         let wPrev = misPrev * fwdShift.targetPdf * fwdShift.jacobian * prevR.weightSum;

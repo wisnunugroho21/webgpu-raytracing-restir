@@ -92,25 +92,43 @@ fn sampleDeterministicEmissive(
     return out;
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+@compute @workgroup_size(8, 4, 1)
+fn main(
+    @builtin(workgroup_id) wgId : vec3<u32>,
+    @builtin(local_invocation_index) localIdx : u32
+) {
     let width = frame.resolution_frame_accum.x;
     let height = frame.resolution_frame_accum.y;
-    if (gid.x >= width || gid.y >= height) {
+    let pixel = wgId.xy * vec2<u32>(8u, 4u) + mortonTile8x4(localIdx);
+    if (pixel.x >= width || pixel.y >= height) {
         return;
     }
 
-    let pixelIdx = gid.y * width + gid.x;
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let gbNorm = textureLoad(gbNormalRoughDepth, coord, 0);
+    let pixelIdx = pixel.y * width + pixel.x;
+    let coord = vec2<i32>(i32(pixel.x), i32(pixel.y));
 
     var res = emptyPathReservoir();
+    let flags = frame.restirConfig.x;
+    let debugMode = frame.restirConfig.w;
+    if ((flags & RESTIR_FLAG_REFERENCE_MODE) != 0u) {
+        outReservoirs[pixelIdx] = res;
+        return;
+    }
+    if (debugMode == 8u) {
+        let splitPx = i32(clamp(frame.tuningParams.y, 0.0, 1.0) * f32(width));
+        if (i32(pixel.x) + 48 < splitPx) {
+            outReservoirs[pixelIdx] = res;
+            return;
+        }
+    }
+
+    let gbNorm = textureLoad(gbNormalRoughDepth, coord, 0);
     if (gbNorm.w <= 0.0) {
         outReservoirs[pixelIdx] = res;
         return;
     }
 
-    let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(f32(width), f32(height));
+    let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(f32(width), f32(height));
     let ndcDepth = textureLoad(gbDepth, coord, 0);
     let visPos = reconstructWorldPos(uv, ndcDepth, frame.invViewProj);
     let visNorm = octDecode(gbNorm.xy);
@@ -120,8 +138,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let visMetal = gbAlbedo.a;
     let visV = safeNormalize(frame.cameraPos_near.xyz - visPos);
 
-    let initSeed = initRng(gid.xy, frame.resolution_frame_accum.z, 509u);
-    var selectRng = initRng(gid.xy, frame.resolution_frame_accum.z, 733u);
+    let initSeed = initRng(pixel, frame.resolution_frame_accum.z, 509u);
+    var selectRng = initRng(pixel, frame.resolution_frame_accum.z, 733u);
 
     let maxBounces = clamp(frame.sceneCounts.z, 1u, 6u);
     let minRoughness = frame.ptParams.x;

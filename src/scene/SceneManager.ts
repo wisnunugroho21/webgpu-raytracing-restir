@@ -7,6 +7,11 @@ import {
   TextureTierManager,
   type TextureTierHandle,
 } from '../core/TextureTierManager';
+import {
+  TriangleAccelAtlas,
+  packTrianglesForAccel,
+  type TriAccelSlice,
+} from '../core/TriangleAccelAtlas';
 import type { LoadedModelPackage } from '../loaders/GltfLoaderService';
 import {
   BLAS_NODE_BASE_OFFSET,
@@ -34,6 +39,7 @@ interface UploadedPrimitive {
   readonly vertexSlice: ArenaSlice;
   readonly indexSlice: ArenaSlice;
   readonly blasSlice: ArenaSlice;
+  readonly triAccelSlice: TriAccelSlice;
   readonly materialId: number;
   readonly vertexCount: number;
   readonly triCount: number;
@@ -114,6 +120,7 @@ export class SceneManager {
   public readonly indexArena: BufferArena;
   /** Unified BvhNode buffer: [0..MAX_TLAS_NODES) is TLAS; [MAX_TLAS_NODES..) is BLASes. */
   public readonly bvhArena: BufferArena;
+  public readonly triAccelAtlas: TriangleAccelAtlas;
   public readonly textureTiers: TextureTierManager;
   public readonly materials: MaterialRegistry;
   public readonly lights: LightManager;
@@ -157,6 +164,7 @@ export class SceneManager {
     // Reserve [0 .. MAX_TLAS_NODES) permanently for TLAS nodes
     this.bvhArena.allocate(MAX_TLAS_NODES);
 
+    this.triAccelAtlas = new TriangleAccelAtlas(device);
     this.textureTiers = new TextureTierManager(device, maxTextureArrayLayers);
     this.materials = new MaterialRegistry(device);
     this.lights = new LightManager(device);
@@ -188,6 +196,7 @@ export class SceneManager {
       this.materials.bufferVersion,
       this.lights.emissiveBufferVersion,
       this.lights.environmentVersion,
+      this.triAccelAtlas.textureVersion,
     ].join(':');
   }
 
@@ -256,6 +265,9 @@ export class SceneManager {
       );
       this.bvhArena.write(blasSlice, new Uint8Array(relocatedBlas));
 
+      const packedTris = packTrianglesForAccel(prim.packedVertices, prim.reorderedIndices);
+      const triAccelSlice = this.triAccelAtlas.allocateAndUpload(packedTris, prim.triCount);
+
       const matId = materialIds[prim.materialIndex] ?? 0;
       const matData = this.materials.getMaterial(matId);
       const isEmissive =
@@ -283,6 +295,7 @@ export class SceneManager {
         vertexSlice,
         indexSlice,
         blasSlice,
+        triAccelSlice,
         materialId: matId,
         vertexCount: prim.vertexCount,
         triCount: prim.triCount,
@@ -502,6 +515,7 @@ export class SceneManager {
         triCount: entry.prim.triCount,
         instanceId: entry.slot,
         flags: 1,
+        triAccelOffset: entry.prim.triAccelSlice.offsetTriangles,
       });
     }
     this.device.queue.writeBuffer(this.instanceBuffer, 0, staging);
@@ -571,7 +585,8 @@ export class SceneManager {
         this.vertexArena.allocatedBytes +
         this.indexArena.allocatedBytes +
         this.bvhArena.allocatedBytes,
-      textureVramBytes: this.textureTiers.getTotalVramBytes(),
+      textureVramBytes:
+        this.textureTiers.getTotalVramBytes() + this.triAccelAtlas.allocatedBytes,
     };
   }
 
@@ -583,6 +598,7 @@ export class SceneManager {
     this.vertexArena.destroy();
     this.indexArena.destroy();
     this.bvhArena.destroy();
+    this.triAccelAtlas.destroy();
     this.textureTiers.destroy();
     this.materials.destroy();
     this.lights.destroy();
@@ -598,6 +614,7 @@ export class SceneManager {
       this.vertexArena.free(prim.vertexSlice);
       this.indexArena.free(prim.indexSlice);
       this.bvhArena.free(prim.blasSlice);
+      this.triAccelAtlas.free(prim.triAccelSlice);
     }
     for (const matId of model.materialIds) {
       this.materials.free(matId);

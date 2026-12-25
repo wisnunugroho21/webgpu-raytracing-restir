@@ -97,26 +97,33 @@ fn traceReferencePath(
     return sanitizeRadiance(radiance);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+@compute @workgroup_size(8, 4, 1)
+fn main(
+    @builtin(workgroup_id) wgId : vec3<u32>,
+    @builtin(local_invocation_index) localIdx : u32
+) {
     let width = frame.resolution_frame_accum.x;
     let height = frame.resolution_frame_accum.y;
-    if (gid.x >= width || gid.y >= height) {
+    let pixel = wgId.xy * vec2<u32>(8u, 4u) + mortonTile8x4(localIdx);
+    if (pixel.x >= width || pixel.y >= height) {
         return;
     }
 
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let coord = vec2<i32>(i32(pixel.x), i32(pixel.y));
     let res = vec2<f32>(f32(width), f32(height));
-    let uv = (vec2<f32>(gid.xy) + 0.5) / res;
-    var rng = initRng(gid.xy, frame.resolution_frame_accum.z, 17u);
+    let uv = (vec2<f32>(pixel) + 0.5) / res;
+    var rng = initRng(pixel, frame.resolution_frame_accum.z, 17u);
 
     let flags = frame.restirConfig.x;
     let debugMode = frame.restirConfig.w;
+    let isRefMode = (flags & RESTIR_FLAG_REFERENCE_MODE) != 0u;
+    let splitPx = u32(clamp(frame.tuningParams.y, 0.0, 1.0) * f32(width));
 
-    // Progressive Ground-Truth Reference Path Tracer (active in reference mode or split-screen)
-    let wantReference = (flags & RESTIR_FLAG_REFERENCE_MODE) != 0u || debugMode == 8u;
+    // Progressive Ground-Truth Reference Path Tracer: in Split Ref|PT mode, only trace
+    // pixels left of the split boundary (saves ~50% RefPT rays with pixel-identical output).
+    let wantReference = isRefMode || (debugMode == 8u && pixel.x <= splitPx + 2u);
     if (wantReference) {
-        let sampleRad = traceReferencePath(gid.xy, res, &rng);
+        let sampleRad = traceReferencePath(pixel, res, &rng);
         let accumCount = frame.resolution_frame_accum.w;
         var accum : vec3<f32>;
         if (accumCount <= 1u) {
@@ -127,6 +134,18 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
             accum = mix(prev, sampleRad, blend);
         }
         textureStore(referenceAccumOut, coord, vec4<f32>(accum, f32(accumCount)));
+    }
+
+    // In full Reference Mode, skip live direct lighting completely
+    if (isRefMode && debugMode != 7u) {
+        return;
+    }
+
+    // In Split Ref|PT mode, skip live direct lighting far left of the split guard apron
+    if (debugMode == 8u && i32(pixel.x) + 48 < i32(splitPx)) {
+        textureStore(directDiffuseOut, coord, vec4<f32>(0.0));
+        textureStore(directSpecularOut, coord, vec4<f32>(0.0));
+        return;
     }
 
     // BVH Traversal Heatmap debug view (debugMode == 7)

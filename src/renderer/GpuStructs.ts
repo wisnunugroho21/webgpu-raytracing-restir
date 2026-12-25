@@ -7,8 +7,9 @@ import { TEXTURE_TIER_NONE, type TextureTierHandle } from '../core/TextureTierMa
 export const PACKED_VERTEX_STRIDE_BYTES = 48; // 3 x vec4<f32>
 export const PACKED_VERTEX_FLOATS = 12;
 
-export const BVH_NODE_STRIDE_BYTES = 32; // 2 x vec4
-export const BVH_NODE_WORDS = 8;
+export const BVH_NODE_STRIDE_BYTES = 64; // Aila-Laine Dual-Child BvhPairNode (4 x vec4)
+export const BVH_NODE_WORDS = 16;
+export const BVH_CHILD_EMPTY = 0xffffffff;
 
 export const MAX_TLAS_NODES = 8192; // Reserved header [0..8192) in unified BvhNodeBuffer
 export const BLAS_NODE_BASE_OFFSET = MAX_TLAS_NODES;
@@ -36,10 +37,10 @@ export const STRUCT_FIELD_OFFSETS = {
     byteSize: PACKED_VERTEX_STRIDE_BYTES,
   },
   BvhNode: {
-    aabbMin: 0,
-    leftOrFirst: 12,
-    aabbMax: 16,
-    triCount: 28,
+    c0Min_index: 0,
+    c0Max_count: 16,
+    c1Min_index: 32,
+    c1Max_count: 48,
     byteSize: BVH_NODE_STRIDE_BYTES,
   },
   InstanceDescriptor: {
@@ -53,7 +54,7 @@ export const STRUCT_FIELD_OFFSETS = {
     triCount: 208,
     instanceId: 212,
     flags: 216,
-    _pad0: 220,
+    triAccelOffset: 220,
     byteSize: INSTANCE_DESC_STRIDE_BYTES,
   },
   MaterialGPU: {
@@ -119,6 +120,7 @@ export const RESTIR_FLAG_BLOOM = 1 << 8;
 export const RESTIR_FLAG_MS_GGX = 1 << 9;
 export const RESTIR_FLAG_DIRECT_MIS = 1 << 10;
 export const RESTIR_FLAG_VIRTUAL_REPROJ = 1 << 11;
+export const RESTIR_FLAG_SCENE_STATIC = 1 << 12;
 
 export const RC_TYPE_INVALID = 0;
 export const RC_TYPE_SURFACE = 1;
@@ -375,6 +377,7 @@ export interface InstanceDescriptorInput {
   readonly triCount: number;
   readonly instanceId: number;
   readonly flags: number;
+  readonly triAccelOffset?: number;
 }
 
 /**
@@ -401,5 +404,5 @@ export function writeInstanceDescriptor(
   u32[52] = inst.triCount >>> 0;
   u32[53] = inst.instanceId >>> 0;
   u32[54] = inst.flags >>> 0;
-  u32[55] = 0;
+  u32[55] = (inst.triAccelOffset ?? 0) >>> 0;
 }

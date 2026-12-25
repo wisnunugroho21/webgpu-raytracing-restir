@@ -36,6 +36,7 @@ import {
   RESTIR_FLAG_HDRI,
   RESTIR_FLAG_MS_GGX,
   RESTIR_FLAG_REFERENCE_MODE,
+  RESTIR_FLAG_SCENE_STATIC,
   RESTIR_FLAG_SPATIAL,
   RESTIR_FLAG_SUN_LIGHT,
   RESTIR_FLAG_TAA,
@@ -182,6 +183,8 @@ export class PathTracerRenderer
 
   private readonly frameUniformBuffer: GPUBuffer;
   private readonly frameStaging = new ArrayBuffer(FRAME_UNIFORMS_STRIDE_BYTES);
+  private readonly frameF32 = new Float32Array(this.frameStaging, 0, FRAME_UNIFORMS_WORDS);
+  private readonly frameU32 = new Uint32Array(this.frameStaging, 0, FRAME_UNIFORMS_WORDS);
   private readonly frameBindGroup: GPUBindGroup;
 
   private sceneBindGroup: GPUBindGroup;
@@ -679,7 +682,8 @@ export class PathTracerRenderer
       this.accumFrameCount += 1;
     }
 
-    this.writeFrameUniforms(camSnap, resources.width, resources.height);
+    const isSceneStatic = !sceneChanged && !this.settings.animateOrb;
+    this.writeFrameUniforms(camSnap, resources.width, resources.height, isSceneStatic);
 
     const swapchainView = this.gpu.context.getCurrentTexture().createView();
     this.frameGraph.executeFrame(swapchainView, this.frameIndex);
@@ -720,10 +724,11 @@ export class PathTracerRenderer
   private writeFrameUniforms(
     cam: ReturnType<Camera['buildFrameSnapshot']>,
     width: number,
-    height: number
+    height: number,
+    isSceneStatic: boolean
   ): void {
-    const f32 = new Float32Array(this.frameStaging, 0, FRAME_UNIFORMS_WORDS);
-    const u32 = new Uint32Array(this.frameStaging, 0, FRAME_UNIFORMS_WORDS);
+    const f32 = this.frameF32;
+    const u32 = this.frameU32;
 
     f32.set(cam.viewProj, 0);
     f32.set(cam.invViewProj, 16);
@@ -758,6 +763,7 @@ export class PathTracerRenderer
     if (this.settings.enableMultiScatterGgx) flags |= RESTIR_FLAG_MS_GGX;
     if (this.settings.enableDirectMis) flags |= RESTIR_FLAG_DIRECT_MIS;
     if (this.settings.enableVirtualReproj) flags |= RESTIR_FLAG_VIRTUAL_REPROJ;
+    if (isSceneStatic) flags |= RESTIR_FLAG_SCENE_STATIC;
 
     u32[76] = flags >>> 0;
     u32[77] = this.settings.maxTemporalM >>> 0;

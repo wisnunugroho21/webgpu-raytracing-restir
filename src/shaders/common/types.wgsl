@@ -14,6 +14,9 @@ const RESTIR_FLAG_BLOOM : u32 = 1u << 8u;
 const RESTIR_FLAG_MS_GGX : u32 = 1u << 9u;
 const RESTIR_FLAG_DIRECT_MIS : u32 = 1u << 10u;
 const RESTIR_FLAG_VIRTUAL_REPROJ : u32 = 1u << 11u;
+const RESTIR_FLAG_SCENE_STATIC : u32 = 1u << 12u;
+
+const BVH_CHILD_EMPTY : u32 = 0xffffffffu;
 
 const RC_TYPE_INVALID : u32 = 0u;
 const RC_TYPE_SURFACE : u32 = 1u;
@@ -33,18 +36,19 @@ struct PackedVertex {
     tangent : vec4<f32>,  // xyz = tangent, w = handedness
 };
 
-// 32-byte cache-aligned BVH node shared by both TLAS ([0..8192)) and BLAS ([8192..)).
-// Interior nodes have `triCount == 0` with children at `leftOrFirst` and `leftOrFirst + 1`.
-// Leaf nodes have `triCount > 0` referencing contiguous triangles (BLAS) or an instanceSlot (TLAS).
+// 64-byte Aila-Laine Dual-Child BVH2 node shared by TLAS ([0..8192)) and BLAS ([8192..)).
+// Both children's AABBs and inline leaf spans live in a single 64-byte cache line:
+// `count == 0u` => interior child node index; `count > 0u` => inline leaf count;
+// `count == BVH_CHILD_EMPTY` => unused slot.
 struct BvhNode {
-    aabbMin : vec3<f32>,
-    leftOrFirst : u32,
-    aabbMax : vec3<f32>,
-    triCount : u32,
+    c0Min_index : vec4<f32>,
+    c0Max_count : vec4<f32>,
+    c1Min_index : vec4<f32>,
+    c1Max_count : vec4<f32>,
 };
 
-// 224-byte per-primitive instance record; inlines vertex/index/BLAS offsets directly
-// to avoid a second buffer indirection on every TLAS leaf hit and stay <= 8 storage buffers.
+// 224-byte per-primitive instance record; inlines vertex/index/BLAS/TriAccel offsets directly
+// to avoid extra buffer indirections and stay strictly <= 8 storage buffers per stage.
 struct InstanceDescriptor {
     objectToWorld : mat4x4<f32>,
     worldToObject : mat4x4<f32>,
@@ -56,7 +60,7 @@ struct InstanceDescriptor {
     triCount : u32,
     instanceId : u32,
     flags : u32,
-    _pad0 : u32,
+    triAccelOffset : u32,
 };
 
 struct MaterialGPU {

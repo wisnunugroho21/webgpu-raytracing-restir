@@ -58,7 +58,7 @@ export class TaaPass implements RenderPassNode {
       ],
     });
 
-    const module = cache.getOrCreateShaderModule('TaaPass', taaResolveWgsl);
+    const module = cache.getOrCreateHalfSpecializedShaderModule('TaaPass', taaResolveWgsl);
     const pipelineLayout = device.createPipelineLayout({
       label: 'Layout-TaaPass',
       bindGroupLayouts: [layouts.frameLayout, layouts.gbufferLayout, passLayout],

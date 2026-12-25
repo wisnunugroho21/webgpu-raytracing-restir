@@ -1,5 +1,6 @@
 // ============================================================================
 // Pass 8B: Jimenez 9-Tap Tent Filter Progressive Bloom Upsample
+// Specialized to hardware `f16` (`half`/`half3`) when `shader-f16` is supported.
 // ============================================================================
 
 #include "../common/types.wgsl"
@@ -21,10 +22,10 @@ struct BloomUpParams {
 @group(1) @binding(2) var dstUpTex : texture_storage_2d<rgba16float, write>;
 @group(1) @binding(3) var<uniform> params : BloomUpParams;
 
-fn sampleLower(uv : vec2<f32>) -> vec3<f32> {
-    return sanitizeRadiance(
+fn sampleLower(uv : vec2<f32>) -> half3 {
+    return half3(sanitizeRadiance(
         textureSampleLevel(lowerTex, linearSampler, clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb
-    );
+    ));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -44,19 +45,18 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let dx = invDst.x * 1.25;
     let dy = invDst.y * 1.25;
 
-    // 9-tap tent filter [1 2 1; 2 4 2; 1 2 1] / 16
     let tent = (
         sampleLower(uv + vec2<f32>(-dx,  dy)) +
-        sampleLower(uv + vec2<f32>(0.0,  dy)) * 2.0 +
+        sampleLower(uv + vec2<f32>(0.0,  dy)) * half(2.0) +
         sampleLower(uv + vec2<f32>( dx,  dy)) +
-        sampleLower(uv + vec2<f32>(-dx, 0.0)) * 2.0 +
-        sampleLower(uv)                       * 4.0 +
-        sampleLower(uv + vec2<f32>( dx, 0.0)) * 2.0 +
+        sampleLower(uv + vec2<f32>(-dx, 0.0)) * half(2.0) +
+        sampleLower(uv)                       * half(4.0) +
+        sampleLower(uv + vec2<f32>( dx, 0.0)) * half(2.0) +
         sampleLower(uv + vec2<f32>(-dx, -dy)) +
-        sampleLower(uv + vec2<f32>(0.0, -dy)) * 2.0 +
+        sampleLower(uv + vec2<f32>(0.0, -dy)) * half(2.0) +
         sampleLower(uv + vec2<f32>( dx, -dy))
-    ) * (1.0 / 16.0);
+    ) * half(1.0 / 16.0);
 
-    let currDown = sanitizeRadiance(textureLoad(currDownTex, coord, 0).rgb);
-    textureStore(dstUpTex, coord, vec4<f32>(currDown + tent * 0.85, 1.0));
+    let currDown = half3(sanitizeRadiance(textureLoad(currDownTex, coord, 0).rgb));
+    textureStore(dstUpTex, coord, vec4<f32>(vec3<f32>(currDown + tent * half(0.85)), 1.0));
 }

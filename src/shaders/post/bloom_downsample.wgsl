@@ -1,5 +1,6 @@
 // ============================================================================
 // Pass 8A: Jimenez 13-Tap Downsample with Karis Firefly Protection (Mip 0)
+// Specialized to hardware `f16` (`half`/`half3`) when `shader-f16` is supported.
 // ============================================================================
 
 #include "../common/types.wgsl"
@@ -20,13 +21,13 @@ struct BloomDownParams {
 @group(1) @binding(1) var dstTex : texture_storage_2d<rgba16float, write>;
 @group(1) @binding(2) var<uniform> params : BloomDownParams;
 
-fn karisWeight(c : vec3<f32>) -> f32 {
-    return 1.0 / (1.0 + luminance(c));
+fn karisWeight(c : half3) -> half {
+    return half(1.0) / (half(1.0) + half(luminance(vec3<f32>(c))));
 }
 
-fn sampleClamped(uv : vec2<f32>) -> vec3<f32> {
+fn sampleClamped(uv : vec2<f32>) -> half3 {
     let clampedUv = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
-    return sanitizeRadiance(textureSampleLevel(srcTex, linearSampler, clampedUv, 0.0).rgb);
+    return half3(sanitizeRadiance(textureSampleLevel(srcTex, linearSampler, clampedUv, 0.0).rgb));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -46,7 +47,6 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let dx = invDst.x * 0.5;
     let dy = invDst.y * 0.5;
 
-    // 13-tap Jimenez filter footprint
     let a = sampleClamped(uv + vec2<f32>(-2.0 * dx,  2.0 * dy));
     let b = sampleClamped(uv + vec2<f32>( 0.0,       2.0 * dy));
     let c = sampleClamped(uv + vec2<f32>( 2.0 * dx,  2.0 * dy));
@@ -64,30 +64,30 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     var outColor : vec3<f32>;
     if (params.mipLevel == 0u) {
-        // Karis partial-group weighting on Mip 0 prevents single bright pixels from flickering
-        let g0 = (a + b + d + e) * 0.25;
-        let g1 = (b + c + e + f) * 0.25;
-        let g2 = (d + e + g + h) * 0.25;
-        let g3 = (e + f + h + i) * 0.25;
-        let g4 = (j + k + l + m) * 0.25;
+        let q = half(0.25);
+        let g0 = (a + b + d + e) * q;
+        let g1 = (b + c + e + f) * q;
+        let g2 = (d + e + g + h) * q;
+        let g3 = (e + f + h + i) * q;
+        let g4 = (j + k + l + m) * q;
 
-        let w0 = karisWeight(g0) * 0.125;
-        let w1 = karisWeight(g1) * 0.125;
-        let w2 = karisWeight(g2) * 0.125;
-        let w3 = karisWeight(g3) * 0.125;
-        let w4 = karisWeight(g4) * 0.500;
-        let wSum = max(w0 + w1 + w2 + w3 + w4, 1e-6);
-        outColor = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / wSum;
+        let w0 = karisWeight(g0) * half(0.125);
+        let w1 = karisWeight(g1) * half(0.125);
+        let w2 = karisWeight(g2) * half(0.125);
+        let w3 = karisWeight(g3) * half(0.125);
+        let w4 = karisWeight(g4) * half(0.500);
+        let wSum = max(f32(w0 + w1 + w2 + w3 + w4), 1e-6);
+        outColor = vec3<f32>(g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / wSum;
 
-        // Soft knee threshold keeps midtones clean while lifting bright emitters & specular glints
-        let l = luminance(outColor);
-        let knee = smoothstep(0.95, 2.2, l);
+        let lum = luminance(outColor);
+        let knee = smoothstep(0.95, 2.2, lum);
         outColor = outColor * knee;
     } else {
-        outColor = e * 0.125 +
-                   (a + c + g + i) * 0.03125 +
-                   (b + d + f + h) * 0.0625 +
-                   (j + k + l + m) * 0.125;
+        let sumH = e * half(0.125) +
+                   (a + c + g + i) * half(0.03125) +
+                   (b + d + f + h) * half(0.0625) +
+                   (j + k + l + m) * half(0.125);
+        outColor = vec3<f32>(sumH);
     }
 
     textureStore(dstTex, dstCoord, vec4<f32>(sanitizeRadiance(outColor), 1.0));

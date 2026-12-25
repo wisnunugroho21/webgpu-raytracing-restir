@@ -103,7 +103,10 @@ export class DenoiserPass implements RenderPassNode {
     });
 
     const temporalMod = cache.getOrCreateShaderModule('DualDenoiserTemporal', temporalAccumWgsl);
-    const atrousMod = cache.getOrCreateShaderModule('DualDenoiserAtrous', atrousWgsl);
+    const atrousMod = cache.getOrCreateHalfSpecializedShaderModule(
+      'DualDenoiserAtrous',
+      atrousWgsl
+    );
 
     const temporalPipeline = await cache.getOrCreateComputePipeline('DualDenoiserTemporal', {
       label: 'Pipeline-DualDenoiserTemporal',

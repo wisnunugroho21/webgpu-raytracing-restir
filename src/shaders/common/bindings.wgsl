@@ -22,6 +22,31 @@
 @group(1) @binding(9) var hdriEnvTex : texture_2d<f32>;
 // 2D sin(theta)-weighted Vose Alias Table for HDRI: rgba32float (prob, aliasFlatIdx, pdfSolidAngle, 0)
 @group(1) @binding(10) var hdriAliasTex : texture_2d<f32>;
+// 2D rgba32float L1 texture-cached Triangle Acceleration Atlas: 3 texels/tri (v0+flat, e1, e2)
+@group(1) @binding(11) var triAccelTex : texture_2d<f32>;
+
+struct PrepackedTri {
+    v0 : vec3<f32>,
+    isFlat : f32,
+    e1 : vec3<f32>,
+    e2 : vec3<f32>,
+};
+
+// Loads a BLAS-ordered pre-packed triangle from the L1-cached 3072-wide rgba32float atlas
+// (1024 triangles per row x 3 contiguous texels per triangle, zero storage buffers used).
+fn loadPrepackedTri(globalTriIdx : u32) -> PrepackedTri {
+    let row = i32(globalTriIdx >> 10u);
+    let col = i32((globalTriIdx & 1023u) * 3u);
+    let t0 = textureLoad(triAccelTex, vec2<i32>(col, row), 0);
+    let t1 = textureLoad(triAccelTex, vec2<i32>(col + 1, row), 0);
+    let t2 = textureLoad(triAccelTex, vec2<i32>(col + 2, row), 0);
+    var tri : PrepackedTri;
+    tri.v0 = t0.xyz;
+    tri.isFlat = t0.w;
+    tri.e1 = t1.xyz;
+    tri.e2 = t2.xyz;
+    return tri;
+}
 
 // Dispatches a packed `(tier << 16) | layer` texture handle to its resolution-tiered
 // `texture_2d_array<f32>` using explicit `textureSampleLevel` (mandatory in compute shaders

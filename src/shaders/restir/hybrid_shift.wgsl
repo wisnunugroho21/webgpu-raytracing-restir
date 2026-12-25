@@ -78,14 +78,111 @@ fn evalDeterministicNeeForReplay(
     return sanitizeRadiance(total);
 }
 
+// Fast low-VGPR k == 2 reconnection-only shift used by `pt_spatial_fast.wgsl`.
+// Contains zero prefix replay loops, zero `traceClosestHit`, and evaluates BSDF + pHat
+// strictly BEFORE `traceAnyHitShadow` so zero-weight shifts skip shadow rays cleanly.
+fn shiftPathReconnectionK2(
+    targetSurf : PrimarySurface,
+    srcR : PathReservoir,
+    outPrePos : ptr<function, vec3<f32>>,
+    skipVis : bool
+) -> ShiftResult {
+    var result : ShiftResult;
+    result.pathF = vec3<f32>(0.0);
+    result.targetPdf = 0.0;
+    result.jacobian = 0.0;
+    result.valid = false;
+    *outPrePos = targetSurf.position;
+
+    let rcType = getPtRcType(srcR);
+    if (!targetSurf.valid || rcType == RC_TYPE_INVALID || rcType == RC_TYPE_PURE_REPLAY || srcR.targetPdf <= 1e-6) {
+        return result;
+    }
+
+    let minRoughness = frame.ptParams.x;
+    let minDistance = frame.ptParams.y;
+    let jacobianClamp = frame.tuningParams.x;
+    let enableVis = !skipVis && ((frame.restirConfig.x & RESTIR_FLAG_VISIBILITY_CHECK) != 0u);
+
+    let prePos = targetSurf.position;
+    let toRc = srcR.rcVertexPos - prePos;
+    let distSq = dot(toRc, toRc);
+    if (distSq < 1e-5) {
+        return result;
+    }
+    let dist = sqrt(distSq);
+    let dirToRc = toRc / dist;
+
+    let rcEndRough = select(srcR.rcRoughness, 1.0, rcType == RC_TYPE_NEE_LIGHT);
+    if (!isReconnectableEdge(targetSurf.roughness, rcEndRough, dist, minRoughness, minDistance)) {
+        return result;
+    }
+
+    let NdotL = dot(targetSurf.normal, dirToRc);
+    if (NdotL <= 1e-4) {
+        return result;
+    }
+
+    let rcNormal = unpackOctNormal(srcR.packedRcNormal);
+    let jacobian = computeReconnectionJacobian(
+        prePos,
+        srcR.rcPreVertexPos,
+        srcR.rcVertexPos,
+        rcNormal,
+        jacobianClamp,
+        rcType == RC_TYPE_NEE_LIGHT
+    );
+    if (jacobian <= 1e-4) {
+        return result;
+    }
+
+    // Evaluate BSDF & targetPdf in registers BEFORE tracing the shadow ray
+    let frPre = evalBsdfDemod(
+        targetSurf.normal, targetSurf.viewDir, dirToRc,
+        targetSurf.albedo, targetSurf.metallic, targetSurf.roughness
+    );
+
+    var rcOutgoing = unpackRgb9e5(srcR.packedRcIrradiance);
+    if (rcType == RC_TYPE_SURFACE) {
+        let rcMat = unpackMaterialSnapshot(srcR.packedRcMat);
+        let rcWi = unpackOctNormal(srcR.packedRcWi);
+        let rcWo = -dirToRc;
+        let cosRcWi = max(0.0, dot(rcNormal, rcWi));
+        if (cosRcWi <= 1e-5) {
+            return result;
+        }
+        let frRc = evalBsdf(rcNormal, rcWo, rcWi, rcMat.rgb, rcMat.a, max(srcR.rcRoughness, 0.12));
+        rcOutgoing = frRc * rcOutgoing * cosRcWi;
+    }
+
+    let shiftedF = sanitizeRadiance(frPre * NdotL * rcOutgoing);
+    let pHat = luminance(shiftedF);
+    if (pHat <= 1e-6) {
+        return result;
+    }
+
+    if (enableVis) {
+        if (traceAnyHitShadow(offsetRayOrigin(prePos, targetSurf.normal), dirToRc, dist - 2.5e-3)) {
+            return result;
+        }
+    }
+
+    result.pathF = shiftedF;
+    result.targetPdf = pHat;
+    result.jacobian = jacobian;
+    result.valid = true;
+    return result;
+}
+
 // Executes the invertible Hybrid Shift T_{q -> p}(R_q) onto `targetSurf` (x_1^p).
 // Returns ShiftResult { pathF, targetPdf, jacobian, valid } plus writes the shifted
 // predecessor vertex `outPrePos` (x_{k-1}^p) so a winning shifted reservoir remains
 // self-consistent for downstream spatial/temporal shifts.
-fn shiftPath(
+fn shiftPathWithVis(
     targetSurf : PrimarySurface,
     srcR : PathReservoir,
-    outPrePos : ptr<function, vec3<f32>>
+    outPrePos : ptr<function, vec3<f32>>,
+    skipVis : bool
 ) -> ShiftResult {
     var result : ShiftResult;
     result.pathF = vec3<f32>(0.0);
@@ -103,7 +200,7 @@ fn shiftPath(
     let minDistance = frame.ptParams.y;
     let maxReplay = u32(clamp(frame.ptParams.z, 1.0, 5.0));
     let jacobianClamp = frame.tuningParams.x;
-    let enableVis = (frame.restirConfig.x & RESTIR_FLAG_VISIBILITY_CHECK) != 0u;
+    let enableVis = !skipVis && ((frame.restirConfig.x & RESTIR_FLAG_VISIBILITY_CHECK) != 0u);
 
     let rcBounce = getPtRcBounce(srcR);
     let pathLen = getPtPathLen(srcR);
@@ -281,27 +378,23 @@ fn shiftPath(
         return result;
     }
 
-    // Shadow-ray visibility validation prevents light leaking through walls/occluders
-    if (enableVis) {
-        if (traceAnyHitShadow(offsetRayOrigin(prePos, preGeoN), dirToRc, dist - 2.5e-3)) {
-            return result;
-        }
-    }
-
-    // Evaluate BSDF at x_{k-1}^p (albedo-demodulated when k == 2, full BSDF when k > 2)
+    // Evaluate BSDF & targetPdf in registers BEFORE tracing the shadow ray so
+    // back-facing or zero-radiance shifts skip `traceAnyHitShadow` cleanly (bit-identical).
     let frPre = select(
         evalBsdf(preShadeN, preV, dirToRc, preAlbedo, preMetal, preRough),
         evalBsdfDemod(preShadeN, preV, dirToRc, preAlbedo, preMetal, preRough),
         rcBounce == 2u
     );
 
-    // Evaluate outgoing radiance L_o(x_k^q -> x_{k-1}^p) purely in registers
     var rcOutgoing = unpackRgb9e5(srcR.packedRcIrradiance);
     if (rcType == RC_TYPE_SURFACE) {
         let rcMat = unpackMaterialSnapshot(srcR.packedRcMat);
         let rcWi = unpackOctNormal(srcR.packedRcWi);
         let rcWo = -dirToRc;
         let cosRcWi = max(0.0, dot(rcNormal, rcWi));
+        if (cosRcWi <= 1e-5) {
+            return result;
+        }
         let frRc = evalBsdf(rcNormal, rcWo, rcWi, rcMat.rgb, rcMat.a, max(srcR.rcRoughness, 0.12));
         rcOutgoing = frRc * rcOutgoing * cosRcWi;
     }
@@ -312,9 +405,24 @@ fn shiftPath(
         return result;
     }
 
+    // Shadow-ray visibility validation prevents light leaking through walls/occluders
+    if (enableVis) {
+        if (traceAnyHitShadow(offsetRayOrigin(prePos, preGeoN), dirToRc, dist - 2.5e-3)) {
+            return result;
+        }
+    }
+
     result.pathF = shiftedF;
     result.targetPdf = pHat;
     result.jacobian = jacobian;
     result.valid = true;
     return result;
+}
+
+fn shiftPath(
+    targetSurf : PrimarySurface,
+    srcR : PathReservoir,
+    outPrePos : ptr<function, vec3<f32>>
+) -> ShiftResult {
+    return shiftPathWithVis(targetSurf, srcR, outPrePos, false);
 }
