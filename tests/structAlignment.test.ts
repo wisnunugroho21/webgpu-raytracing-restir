@@ -31,7 +31,7 @@ describe('GPU Struct Byte Alignment & WGSL Bundling', () => {
       expect(byteSize % 16).toBe(0);
     }
 
-    expect(STRUCT_FIELD_OFFSETS.PathReservoir.byteSize).toBe(64);
+    expect(STRUCT_FIELD_OFFSETS.PathReservoir.byteSize).toBe(128);
     expect(STRUCT_FIELD_OFFSETS.BvhNode.byteSize).toBe(32);
     expect(STRUCT_FIELD_OFFSETS.FrameUniforms.byteSize).toBe(480);
   });

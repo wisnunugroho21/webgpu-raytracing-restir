@@ -23,19 +23,18 @@ fn safeNormalize(v : vec3<f32>) -> vec3<f32> {
 }
 
 fn sanitizeScalar(x : f32) -> f32 {
-    if (!(x == x) || abs(x) > 1e12) {
+    if ((bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u) {
         return 0.0;
     }
     return x;
 }
 
-// Guards temporal and spatial reuse buffers against NaN/Inf fireflies: a single
-// invalid pixel would otherwise spread across neighboring pixels via spatial reuse.
+// Reject non-finite arithmetic without truncating finite radiance.
 fn sanitizeRadiance(c : vec3<f32>) -> vec3<f32> {
     let r = max(0.0, sanitizeScalar(c.x));
     let g = max(0.0, sanitizeScalar(c.y));
     let b = max(0.0, sanitizeScalar(c.z));
-    return min(vec3<f32>(r, g, b), vec3<f32>(500.0));
+    return vec3<f32>(r, g, b);
 }
 
 // Duff et al. (2017) branchless Pixar orthonormal basis construction from a unit normal `n`.

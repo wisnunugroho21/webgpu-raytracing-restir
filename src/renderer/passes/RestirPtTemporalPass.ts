@@ -13,10 +13,13 @@ import type { BindGroupProvider } from './GBufferPass';
  * Binds `@group(1)` (6 storage buffers) + `prevTemporal` (read) + `currTemporal`
  * (read_write) = exactly 8 storage buffers, executing forward & inverse Hybrid
  * Shifts with Generalized Balance MIS against previous-frame G-Buffer history.
+ * Unchanged primary domains use an identity pipeline and update history in place.
  */
 export class RestirPtTemporalPass implements RenderPassNode {
   public readonly name = '4. ReSTIR PT Temporal';
   private readonly pipeline: GPUComputePipeline;
+  private readonly identityPipeline: GPUComputePipeline;
+  private readonly useIdentity: () => boolean;
   private readonly passLayout: GPUBindGroupLayout;
   private readonly bindings: BindGroupProvider;
   private cachedBindGroups: readonly [GPUBindGroup, GPUBindGroup] | null = null;
@@ -24,10 +27,14 @@ export class RestirPtTemporalPass implements RenderPassNode {
 
   private constructor(
     pipeline: GPUComputePipeline,
+    identityPipeline: GPUComputePipeline,
+    useIdentity: () => boolean,
     passLayout: GPUBindGroupLayout,
     bindings: BindGroupProvider
   ) {
     this.pipeline = pipeline;
+    this.identityPipeline = identityPipeline;
+    this.useIdentity = useIdentity;
     this.passLayout = passLayout;
     this.bindings = bindings;
   }
@@ -36,7 +43,8 @@ export class RestirPtTemporalPass implements RenderPassNode {
     device: GPUDevice,
     cache: PipelineCache,
     layouts: SharedLayouts,
-    bindings: BindGroupProvider
+    bindings: BindGroupProvider,
+    useIdentity: () => boolean
   ): Promise<RestirPtTemporalPass> {
     const passLayout = device.createBindGroupLayout({
       label: 'Layout-RestirPtTemporal-Group3',
@@ -71,7 +79,11 @@ export class RestirPtTemporalPass implements RenderPassNode {
       compute: { module, entryPoint: 'main' },
     });
 
-    return new RestirPtTemporalPass(pipeline, passLayout, bindings);
+    const identityPipeline = await cache.getOrCreateComputePipeline('RestirPtTemporalIdentity', {
+      layout: pipelineLayout,
+      compute: { module, entryPoint: 'mainIdentity' },
+    });
+    return new RestirPtTemporalPass(pipeline, identityPipeline, useIdentity, passLayout, bindings);
   }
 
   public execute(ctx: FramePassContext): void {
@@ -90,11 +102,11 @@ export class RestirPtTemporalPass implements RenderPassNode {
         | GPUComputePassTimestampWrites
         | undefined,
     });
-    pass.setPipeline(this.pipeline);
+    pass.setPipeline(this.useIdentity() ? this.identityPipeline : this.pipeline);
     pass.setBindGroup(0, this.bindings.getFrameBindGroup());
     pass.setBindGroup(1, this.bindings.getSceneBindGroup());
     pass.setBindGroup(2, this.bindings.getGBufferBindGroup(ctx.currPingPong));
-    pass.setBindGroup(3, this.cachedBindGroups[ctx.currPingPong]);
+    pass.setBindGroup(3, this.cachedBindGroups[ctx.finalReservoirIndex]);
     pass.dispatchWorkgroups(Math.ceil(r.width / 8), Math.ceil(r.height / 8), 1);
     pass.end();
   }

@@ -3,7 +3,7 @@ import {
   BVH_NODE_WORDS,
   MAX_TLAS_NODES,
 } from '../renderer/GpuStructs';
-import type { Aabb } from './BvhTypes';
+import { linearizeBvhNodes, type Aabb } from './BvhTypes';
 
 /**
  * World-space bounding input for a single active primitive instance placed in the TLAS.
@@ -51,6 +51,7 @@ export function buildTlas(instances: readonly TlasInstanceInput[]): TlasBuildRes
     };
   }
 
+  if (2 * count - 1 > MAX_TLAS_NODES) throw new Error("Scene exceeds the TLAS instance capacity");
   const maxNodes = Math.min(MAX_TLAS_NODES, Math.max(2, count * 2));
   const rawBuffer = new ArrayBuffer(maxNodes * BVH_NODE_STRIDE_BYTES);
   const nodeF32 = new Float32Array(rawBuffer);
@@ -187,7 +188,7 @@ export function buildTlas(instances: readonly TlasInstanceInput[]): TlasBuildRes
   }
 
   return {
-    nodesBuffer: rawBuffer.slice(0, nodesUsed * BVH_NODE_STRIDE_BYTES),
+    nodesBuffer: linearizeBvhNodes(rawBuffer, nodesUsed),
     nodeCount: nodesUsed,
     leafInstanceOrder,
   };

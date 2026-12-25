@@ -2,7 +2,7 @@
 // Pass 4: ReSTIR PT Temporal Hybrid Shift Reuse (In-Place 8-Buffer Merge)
 // Reads initial candidate from currTemporal[p], reprojects to prevTemporal[prev],
 // executes forward & inverse Hybrid Shifts with Generalized Balance MIS, and
-// writes the merged 64-byte PathReservoir back in-place into currTemporal[p].
+// writes the merged 128-byte PathReservoir back in-place into currTemporal[p].
 // ============================================================================
 
 #include "./hybrid_shift.wgsl"
@@ -15,6 +15,8 @@
 @group(2) @binding(4) var gbDepth : texture_depth_2d;
 @group(2) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
 @group(2) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
+
+@group(2) @binding(7) var gbPrevDepth : texture_depth_2d;
 
 @group(3) @binding(0) var<storage, read> prevTemporalReservoirs : array<PathReservoir>;
 @group(3) @binding(1) var<storage, read_write> currTemporalReservoirs : array<PathReservoir>;
@@ -41,8 +43,7 @@ fn loadCurrentPrimarySurface(coord : vec2<i32>, res : vec2<f32>) -> PrimarySurfa
     return s;
 }
 
-// Reconstructs the complete previous-frame primary hit x_1^{prev} using ping-ponged
-// prevNormalRoughDepth + prevAlbedoMetallic + invPrevViewProj + prevCameraPos (no 2nd depth buffer!).
+// Reconstruct the previous primary point from its actual raster depth.
 fn loadPrevPrimarySurface(coord : vec2<i32>, res : vec2<f32>) -> PrimarySurface {
     var s : PrimarySurface;
     s.valid = false;
@@ -53,9 +54,7 @@ fn loadPrevPrimarySurface(coord : vec2<i32>, res : vec2<f32>) -> PrimarySurface 
     }
     let uv = (vec2<f32>(coord) + 0.5) / res;
     let prevCam = frame.prevCameraPos_pad.xyz;
-    let worldFar = reconstructWorldPos(uv, 0.999, frame.invPrevViewProj);
-    let rayDir = safeNormalize(worldFar - prevCam);
-    let pos = prevCam + rayDir * viewDist;
+    let pos = reconstructWorldPos(uv, textureLoad(gbPrevDepth, coord, 0), frame.invPrevViewProj);
     let prevAlbedo = textureLoad(gbPrevAlbedoMetallic, coord, 0);
 
     s.position = pos;
@@ -63,7 +62,7 @@ fn loadPrevPrimarySurface(coord : vec2<i32>, res : vec2<f32>) -> PrimarySurface 
     s.roughness = prevGb.z;
     s.albedo = prevAlbedo.rgb;
     s.metallic = prevAlbedo.a;
-    s.viewDir = -rayDir;
+    s.viewDir = safeNormalize(prevCam - pos);
     s.valid = true;
     return s;
 }
@@ -77,7 +76,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     }
 
     let enableTemporal = (frame.restirConfig.x & RESTIR_FLAG_TEMPORAL) != 0u;
-    if (!enableTemporal || frame.resolution_frame_accum.z == 0u) {
+    if (!enableTemporal || (frame.restirConfig.x & RESTIR_FLAG_HISTORY_VALID) == 0u) {
         return;
     }
 
@@ -88,6 +87,12 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let currGb = textureLoad(gbNormalRoughDepth, coord, 0);
     let currDepth = currGb.w;
     if (currDepth <= 0.0) {
+        return;
+    }
+
+    // Skipped domains keep their independently generated canonical estimator.
+    // The schedule uses only pixel/frame indices, independent of path samples.
+    if ((initRng(gid.xy / 8u, frame.resolution_frame_accum.z, 2719u) & (shiftedReuseDivisor() - 1u)) != 0u) {
         return;
     }
 
@@ -142,7 +147,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let prevAge = getPtAge(prevR);
     let maxTemporalM = max(1u, frame.restirConfig.y);
 
-    if (prevM == 0u || prevAge > 60u) {
+    if (prevM == 0u) {
         return;
     }
 
@@ -171,7 +176,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
         &combined,
         currR,
         wCurr,
-        unpackRgb9e5(currR.packedPathF),
+        currR.pathF,
         currR.targetPdf,
         currR.rcPreVertexPos,
         0u,
@@ -200,4 +205,50 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     setPtMAge(&combined, finalM, getPtAge(combined));
     finalizeGrisWeight(&combined);
     currTemporalReservoirs[pixelIdx] = combined;
+}
+
+// Separate kernel keeps expensive traversal registers out of the identity pass.
+@compute @workgroup_size(8, 8, 1)
+fn mainIdentity(@builtin(global_invocation_id) gid : vec3<u32>) {
+    let size = frame.resolution_frame_accum.xy;
+    let flags = frame.restirConfig.x;
+    if (any(gid.xy >= size) || (flags & RESTIR_FLAG_TEMPORAL) == 0u ||
+        (flags & RESTIR_FLAG_IDENTICAL_PRIMARY_DOMAIN) == 0u) { return; }
+
+    // Bind group roles are reversed here: read the fresh sample and update the
+    // actual history at the same pixel. Different invocations never share it.
+    let idx = gid.y * size.x + gid.x;
+    let currM = prevTemporalReservoirs[idx].M_and_flags & 0xfffu;
+    let prevFlags = currTemporalReservoirs[idx].M_and_flags;
+    let cap = max(1u, frame.restirConfig.y);
+    let prevM = min(prevFlags & 0xfffu, cap);
+    if (currM == 0u && prevM == 0u) { return; }
+    if (currM == 0u || prevM == 0u) {
+        currTemporalReservoirs[idx] = prevTemporalReservoirs[idx];
+        return;
+    }
+    let total = f32(currM + prevM);
+    let wCurr = prevTemporalReservoirs[idx].targetPdf * prevTemporalReservoirs[idx].weightSum * f32(currM) / total;
+    let wPrev = currTemporalReservoirs[idx].targetPdf * currTemporalReservoirs[idx].weightSum * f32(prevM) / total;
+    let sum = wCurr + wPrev;
+    var rng = initRng(gid.xy, frame.resolution_frame_accum.z, 619u);
+    let count = min(cap + 1u, currM + prevM);
+    if (sum <= 0.0) {
+        currTemporalReservoirs[idx].M_and_flags = count;
+        currTemporalReservoirs[idx].targetPdf = 0.0;
+        currTemporalReservoirs[idx].weightSum = 0.0;
+        return;
+    }
+    if (wPrev > 0.0 && randF32(&rng) * sum < wPrev) {
+        let targetValue = currTemporalReservoirs[idx].targetPdf;
+        let age = min((prevFlags >> 22u) + 1u, 1023u);
+        currTemporalReservoirs[idx].M_and_flags = (prevFlags & 0x003ff000u) | count | (age << 22u);
+        currTemporalReservoirs[idx].weightSum = sanitizeScalar(sum / targetValue);
+    } else {
+        var combined = prevTemporalReservoirs[idx];
+        setPtMAge(&combined, count, 0u);
+        combined.weightSum = sum;
+        finalizeGrisWeight(&combined);
+        currTemporalReservoirs[idx] = combined;
+    }
 }

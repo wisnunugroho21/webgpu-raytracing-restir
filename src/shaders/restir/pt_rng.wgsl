@@ -16,6 +16,7 @@ const RNG_DIM_NEE_TRI_V : u32 = 6u;
 const RNG_DIM_SUN_U1    : u32 = 7u;
 const RNG_DIM_SUN_U2    : u32 = 8u;
 const RNG_DIM_RR        : u32 = 9u;
+const RNG_DIM_WALK_BUDGET : u32 = 10u;
 
 fn sampleBounceRand(initSeed : u32, bounce : u32, dim : u32) -> f32 {
     let h = pcgHash(initSeed ^ (bounce * 747796405u + dim * 2891336453u));

@@ -36,13 +36,8 @@ fn computeReconnectionJacobian(
     let distSqTarget = dot(toTarget, toTarget);
     let distSqSource = dot(toSource, toSource);
 
-    if (distSqTarget < 1e-5 || distSqSource < 1e-5) {
+    if (distSqTarget <= 0.0 || distSqSource <= 0.0) {
         return 0.0;
-    }
-
-    // Distant directional sun virtual light points have unit solid-angle Jacobian
-    if (distSqSource > 1e8 && distSqTarget > 1e8) {
-        return 1.0;
     }
 
     let dirTarget = toTarget * inverseSqrt(distSqTarget);
@@ -55,14 +50,15 @@ fn computeReconnectionJacobian(
         cosSource = abs(cosSource);
     }
 
-    if (cosTarget <= 1e-3 || cosSource <= 1e-3) {
+    if (cosTarget <= 0.0 || cosSource <= 0.0) {
         return 0.0;
     }
 
-    let jacobian = (cosTarget * distSqSource) / max(cosSource * distSqTarget, 1e-6);
-    if (!(jacobian == jacobian) || jacobian <= 1e-4) {
+    let jacobian = (cosTarget * distSqSource) / (cosSource * distSqTarget);
+    // Restrict the shift domain symmetrically, retaining the true determinant.
+    let cMax = max(jacobianClamp, 1.0);
+    if (sanitizeScalar(jacobian) <= 0.0 || jacobian < 1.0 / cMax || jacobian > cMax) {
         return 0.0;
     }
-    let cMax = max(jacobianClamp, 1.0);
-    return clamp(jacobian, 1.0 / cMax, cMax);
+    return jacobian;
 }

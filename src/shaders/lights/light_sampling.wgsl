@@ -56,7 +56,7 @@ fn sampleEmissiveTriangleLight(
 
     let toLight = lightPos - shadePos;
     let distSq = dot(toLight, toLight);
-    if (distSq < 1e-6) {
+    if (distSq <= 0.0) {
         return out;
     }
 
@@ -65,12 +65,12 @@ fn sampleEmissiveTriangleLight(
     let lightN = safeNormalize(cross(e1, e2));
     // Double-sided area light falloff (abs ensures inward-pointing panels emit cleanly)
     let cosLight = abs(dot(lightN, -dir));
-    if (cosLight < 1e-4) {
+    if (cosLight <= 0.0) {
         return out;
     }
 
-    let area = max(tri.v0_area.w, 1e-6);
-    let pmf = max(tri.e1_pmf.w, 1e-7);
+    let area = tri.v0_area.w;
+    let pmf = tri.e1_pmf.w;
     let pdfArea = pmf / area;
     let pdfSolidAngle = (pdfArea * distSq) / cosLight;
 
@@ -103,9 +103,9 @@ fn evaluateDirectLighting(
     // 1. Emissive Triangle Area Light (Alias Table O(1) NEE)
     if (frame.sceneCounts.x > 0u) {
         let ls = sampleEmissiveTriangleLight(pos, rng);
-        if (ls.valid && ls.pdf > 1e-6) {
+        if (ls.valid && ls.pdf > 0.0) {
             let NdotL = dot(shadeN, ls.dir);
-            if (NdotL > 1e-4) {
+            if (NdotL > 0.0) {
                 let occluded = traceAnyHitShadow(rayOrig, ls.dir, ls.dist - 2e-3);
                 if (!occluded) {
                     let fr = select(
@@ -120,13 +120,13 @@ fn evaluateDirectLighting(
     }
 
     // 2. Analytic Directional Sun (soft angular disk sampling)
-    if ((frame.restirConfig.x & RESTIR_FLAG_SUN_LIGHT) != 0u && frame.sunDir_intensity.w > 1e-4) {
+    if ((frame.restirConfig.x & RESTIR_FLAG_SUN_LIGHT) != 0u && frame.sunDir_intensity.w > 0.0) {
         let sunBaseDir = safeNormalize(frame.sunDir_intensity.xyz);
         let sunBasis = buildOrthonormalBasis(sunBaseDir);
         let disk = vogelDiskSample(0u, 1u, randF32(rng) * TWO_PI) * 0.018 * sqrt(randF32(rng));
         let sunDir = safeNormalize(sunBasis * vec3<f32>(disk.x, disk.y, 1.0));
         let NdotL = dot(shadeN, sunDir);
-        if (NdotL > 1e-4) {
+        if (NdotL > 0.0) {
             let occluded = traceAnyHitShadow(rayOrig, sunDir, RAY_T_MAX);
             if (!occluded) {
                 let fr = select(

@@ -2,7 +2,7 @@
 /**
  * Real-time controls for the pure ReSTIR PT pipeline (Temporal/Spatial Hybrid
  * Shift reuse, path bounce depth, reconnection roughness & distance thresholds,
- * spatial taps/passes/radius, Jacobian clamp, visibility rays), SVGF denoiser,
+ * spatial taps/passes/radius, Jacobian limit, reconnection reuse), SVGF denoiser,
  * Reference Path Tracer toggle, lighting, and AgX/ACES tone mapping.
  */
 import { useRendererStore } from '../stores/useRendererStore';
@@ -11,6 +11,7 @@ const store = useRendererStore();
 
 function toggle(
   key:
+    | 'enableSubpixelJitter'
     | 'enableTemporalReuse'
     | 'enableSpatialReuse'
     | 'enableVisibilityCheck'
@@ -51,7 +52,33 @@ function setNumber(
       <button class="tiny-btn" @click="store.resetSettings()">Reset</button>
     </div>
 
+    <div class="slider-row">
+      <div class="slider-label">
+        <span title="Sparse tiles and continuation roulette compensate their proposal probabilities in the reservoir weight.">Fresh path samples / pixel</span>
+        <span>{{ (1 / store.settings.pathSamplingDivisor).toFixed(3) }}</span>
+      </div>
+      <div class="inline-seg">
+        <button v-for="divisor in ([1, 2, 4, 8, 16] as const)" :key="divisor"
+          class="tiny-btn" :class="{ active: store.settings.pathSamplingDivisor === divisor }"
+          @click="store.patchSettings({ pathSamplingDivisor: divisor })">
+          {{ divisor === 1 ? '1' : '1/' + divisor }}
+        </button>
+      </div>
+      <div class="slider-label"><span title="A random fraction of shifted reuse passes runs each frame. Other pixels retain their canonical estimate.">Shifted reuse sampling</span><span>1/{{ store.settings.reuseSamplingDivisor }}</span></div>
+      <div class="inline-seg">
+        <button v-for="divisor in ([1, 2, 4, 8] as const)" :key="divisor" class="tiny-btn" :class="{ active: store.settings.reuseSamplingDivisor === divisor }" @click="store.patchSettings({ reuseSamplingDivisor: divisor })">{{ divisor === 1 ? '1' : '1/' + divisor }}</button>
+      </div>
+      <div class="inline-seg">
+        <button class="tiny-btn" @click="store.patchSettings({ pathSamplingDivisor: 8, reuseSamplingDivisor: 4, denoiserIterations: 2, spatialTaps: 1, spatialPassCount: 1, enableSubpixelJitter: false })">Real-time</button>
+        <button class="tiny-btn" @click="store.patchSettings({ pathSamplingDivisor: 1, reuseSamplingDivisor: 1, denoiserIterations: 4, spatialTaps: 3, spatialPassCount: 1, enableSubpixelJitter: true })">Full quality</button>
+      </div>
+    </div>
+
     <div class="toggle-grid">
+      <label class="toggle-row">
+        <input type="checkbox" :checked="store.settings.enableSubpixelJitter" @change="toggle('enableSubpixelJitter')" />
+        <span>Subpixel Jitter</span>
+      </label>
       <label class="toggle-row">
         <input
           type="checkbox"
@@ -76,7 +103,7 @@ function setNumber(
           :checked="store.settings.enableVisibilityCheck"
           @change="toggle('enableVisibilityCheck')"
         />
-        <span>Reconnection Visibility Ray</span>
+        <span>Reuse via Vertex Reconnection</span>
       </label>
 
       <label class="toggle-row">
@@ -94,7 +121,7 @@ function setNumber(
           :checked="store.settings.referenceMode"
           @change="toggle('referenceMode')"
         />
-        <span>Ground-Truth Ref PT</span>
+        <span>Reference PT</span>
       </label>
 
       <label class="toggle-row">
@@ -222,7 +249,7 @@ function setNumber(
 
       <div class="slider-row">
         <div class="slider-label">
-          <span>Jacobian Clamp |J|</span>
+          <span>Jacobian Shift Limit |J|</span>
           <span>{{ store.settings.jacobianClamp.toFixed(1) }}</span>
         </div>
         <input

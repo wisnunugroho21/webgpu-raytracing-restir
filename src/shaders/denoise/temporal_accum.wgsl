@@ -20,8 +20,8 @@
 @group(2) @binding(0) var rawIndirectTex : texture_2d<f32>;
 @group(2) @binding(1) var prevColorTex : texture_2d<f32>;
 @group(2) @binding(2) var prevMomentsTex : texture_2d<f32>;
-@group(2) @binding(3) var outColorTex : texture_storage_2d<rgba16float, write>;
-@group(2) @binding(4) var outMomentsTex : texture_storage_2d<rgba16float, write>;
+@group(2) @binding(3) var outColorTex : texture_storage_2d<rgba32float, write>;
+@group(2) @binding(4) var outMomentsTex : texture_storage_2d<rgba32float, write>;
 @group(2) @binding(5) var directLightTex : texture_2d<f32>;
 
 @compute @workgroup_size(8, 8, 1)
@@ -44,7 +44,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let debugMode = frame.restirConfig.w;
     let currInput = select(directDemod + rawIndirect, rawIndirect, debugMode == 1u);
 
-    if (currDepth <= 0.0 || (frame.restirConfig.x & RESTIR_FLAG_DENOISER) == 0u || frame.resolution_frame_accum.z == 0u) {
+    if (currDepth <= 0.0 || (frame.restirConfig.x & RESTIR_FLAG_DENOISER) == 0u || (frame.restirConfig.x & RESTIR_FLAG_DENOISE_HISTORY_VALID) == 0u) {
         let l = luminance(currInput);
         textureStore(outColorTex, coord, vec4<f32>(currInput, 1.0));
         textureStore(outMomentsTex, coord, vec4<f32>(l, l * l, 1.0, 0.0));

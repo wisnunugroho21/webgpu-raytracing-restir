@@ -19,7 +19,7 @@
 
 @group(2) @binding(0) var inColorTex : texture_2d<f32>;
 @group(2) @binding(1) var inMomentsTex : texture_2d<f32>;
-@group(2) @binding(2) var outColorTex : texture_storage_2d<rgba16float, write>;
+@group(2) @binding(2) var outColorTex : texture_storage_2d<rgba32float, write>;
 @group(2) @binding(3) var<uniform> atrousParams : vec4<u32>; // x = stepSize
 
 @compute @workgroup_size(8, 8, 1)

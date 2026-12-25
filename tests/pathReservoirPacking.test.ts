@@ -12,17 +12,17 @@ import {
   unpackPathFlags,
 } from '../src/renderer/GpuStructs';
 
-describe('ReSTIR PT 64-Byte PathReservoir Packing', () => {
-  it('enforces exact 64-byte std430 alignment for PathReservoir fields', () => {
-    expect(PATH_RESERVOIR_STRIDE_BYTES).toBe(64);
+describe('ReSTIR PT 128-Byte PathReservoir Packing', () => {
+  it('enforces exact 128-byte std430 alignment for PathReservoir fields', () => {
+    expect(PATH_RESERVOIR_STRIDE_BYTES).toBe(128);
     expect(STRUCT_FIELD_OFFSETS.PathReservoir.rcVertexPos).toBe(0);
-    expect(STRUCT_FIELD_OFFSETS.PathReservoir.packedRcNormal).toBe(12);
+    expect(STRUCT_FIELD_OFFSETS.PathReservoir.initSeed).toBe(12);
     expect(STRUCT_FIELD_OFFSETS.PathReservoir.rcPreVertexPos).toBe(16);
-    expect(STRUCT_FIELD_OFFSETS.PathReservoir.initSeed).toBe(28);
-    expect(STRUCT_FIELD_OFFSETS.PathReservoir.packedPathF).toBe(32);
-    expect(STRUCT_FIELD_OFFSETS.PathReservoir.weightSum).toBe(48);
-    expect(STRUCT_FIELD_OFFSETS.PathReservoir.rcRoughness).toBe(56);
-    expect(STRUCT_FIELD_OFFSETS.PathReservoir.M_and_flags).toBe(60);
+    expect(STRUCT_FIELD_OFFSETS.PathReservoir.replayKind).toBe(28);
+    expect(STRUCT_FIELD_OFFSETS.PathReservoir.pathF).toBe(32);
+    expect(STRUCT_FIELD_OFFSETS.PathReservoir.weightSum).toBe(44);
+    expect(STRUCT_FIELD_OFFSETS.PathReservoir.rcRoughness).toBe(76);
+    expect(STRUCT_FIELD_OFFSETS.PathReservoir.M_and_flags).toBe(124);
   });
 
   it('round-trips M, rcBounce, pathLen, rcType, and age bitfields cleanly', () => {

@@ -20,12 +20,14 @@ export interface SpatialReuseConfigProvider {
 /**
  * Pass 5 (ReSTIR PT Spatial Hybrid Shift Reuse):
  * Executes 1 or 2 ping-pong spatial reuse iterations with forward/inverse Hybrid
- * Shifts and Generalized Defensive Pairwise MIS (staying strictly at 8 storage
+ * Shifts and Generalized Defensive Pairwise MIS. For one tap, unordered pixel
+ * pairs share both shift evaluations (staying strictly at 8 storage
  * buffers). On the final iteration, outputs demodulated indirect `F * W` to `rawIndirectTex`.
  */
 export class RestirPtSpatialPass implements RenderPassNode {
   public readonly name = '5. ReSTIR PT Spatial';
   private readonly pipeline: GPUComputePipeline;
+  private readonly pairPipeline: GPUComputePipeline;
   private readonly passLayout: GPUBindGroupLayout;
   private readonly bindings: BindGroupProvider;
   private readonly configProvider: SpatialReuseConfigProvider;
@@ -36,12 +38,14 @@ export class RestirPtSpatialPass implements RenderPassNode {
 
   private constructor(
     pipeline: GPUComputePipeline,
+    pairPipeline: GPUComputePipeline,
     passLayout: GPUBindGroupLayout,
     bindings: BindGroupProvider,
     configProvider: SpatialReuseConfigProvider,
     iterUniformBuffers: readonly [GPUBuffer, GPUBuffer]
   ) {
     this.pipeline = pipeline;
+    this.pairPipeline = pairPipeline;
     this.passLayout = passLayout;
     this.bindings = bindings;
     this.configProvider = configProvider;
@@ -71,7 +75,7 @@ export class RestirPtSpatialPass implements RenderPassNode {
         {
           binding: 2,
           visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: 'write-only', format: 'rgba16float' },
+          storageTexture: { access: 'write-only', format: 'rgba32float' },
         },
         {
           binding: 3,
@@ -98,6 +102,10 @@ export class RestirPtSpatialPass implements RenderPassNode {
       compute: { module, entryPoint: 'main' },
     });
 
+    const pairPipeline = await cache.getOrCreateComputePipeline('RestirPtSpatialPair', {
+      layout: pipelineLayout,
+      compute: { module, entryPoint: 'mainPair' },
+    });
     const iter0Buf = device.createBuffer({
       label: 'PtSpatialParams-Iter0',
       size: 16,
@@ -109,7 +117,7 @@ export class RestirPtSpatialPass implements RenderPassNode {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
-    return new RestirPtSpatialPass(pipeline, passLayout, bindings, configProvider, [
+    return new RestirPtSpatialPass(pipeline, pairPipeline, passLayout, bindings, configProvider, [
       iter0Buf,
       iter1Buf,
     ]);
@@ -168,11 +176,11 @@ export class RestirPtSpatialPass implements RenderPassNode {
         | GPUComputePassTimestampWrites
         | undefined,
     });
-    pass.setPipeline(this.pipeline);
+    pass.setPipeline(taps === 1 ? this.pairPipeline : this.pipeline);
     pass.setBindGroup(0, this.bindings.getFrameBindGroup());
     pass.setBindGroup(1, this.bindings.getSceneBindGroup());
     pass.setBindGroup(2, this.bindings.getGBufferBindGroup(ctx.currPingPong));
-    pass.setBindGroup(3, this.cachedIter0Groups[ctx.currPingPong]);
+    pass.setBindGroup(3, this.cachedIter0Groups[ctx.finalReservoirIndex]);
     pass.dispatchWorkgroups(workgroupsX, workgroupsY, 1);
 
     if (passCount === 2) {

@@ -1,5 +1,5 @@
 // ============================================================================
-// ReSTIR PT 64-Byte PathReservoir Helpers, Bitfield & Material Snapshot Packers
+// ReSTIR PT 128-Byte PathReservoir Helpers, Bitfield & Material Snapshot Packers
 // ============================================================================
 
 #include "../common/types.wgsl"
@@ -24,18 +24,6 @@ struct ShiftResult {
 
 fn emptyPathReservoir() -> PathReservoir {
     var r : PathReservoir;
-    r.rcVertexPos = vec3<f32>(0.0);
-    r.packedRcNormal = 0u;
-    r.rcPreVertexPos = vec3<f32>(0.0);
-    r.initSeed = 0u;
-    r.packedPathF = 0u;
-    r.packedRcIrradiance = 0u;
-    r.packedRcWi = 0u;
-    r.packedRcMat = 0u;
-    r.weightSum = 0.0;
-    r.targetPdf = 0.0;
-    r.rcRoughness = 1.0;
-    r.M_and_flags = 0u;
     return r;
 }
 
@@ -102,3 +90,7 @@ fn unpackMaterialSnapshot(packed : u32) -> vec4<f32> {
 fn getDemodFactor(albedo : vec3<f32>, metallic : f32) -> vec3<f32> {
     return max(mix(albedo, vec3<f32>(1.0), metallic), vec3<f32>(0.05));
 }
+
+// Power-of-two sample budgets. The schedule uses independent RNG streams.
+fn initialSamplingDivisor() -> u32 { return max(1u, u32(frame.ptParams.w) & 31u); }
+fn shiftedReuseDivisor() -> u32 { return max(1u, u32(frame.ptParams.w) >> 5u); }

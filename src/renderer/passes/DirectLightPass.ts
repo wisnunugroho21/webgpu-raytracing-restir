@@ -17,6 +17,8 @@ import type { BindGroupProvider } from './GBufferPass';
 export class DirectLightPass implements RenderPassNode {
   public readonly name = '2. Direct Light & RefPT';
   private readonly pipeline: GPUComputePipeline;
+  private readonly refPipeline: GPUComputePipeline;
+  private readonly wantReference: () => boolean;
   private readonly passLayout: GPUBindGroupLayout;
   private readonly bindings: BindGroupProvider;
   private cachedBindGroups: readonly [GPUBindGroup, GPUBindGroup] | null = null;
@@ -24,10 +26,14 @@ export class DirectLightPass implements RenderPassNode {
 
   private constructor(
     pipeline: GPUComputePipeline,
+    refPipeline: GPUComputePipeline,
+    wantReference: () => boolean,
     passLayout: GPUBindGroupLayout,
     bindings: BindGroupProvider
   ) {
     this.pipeline = pipeline;
+    this.refPipeline = refPipeline;
+    this.wantReference = wantReference;
     this.passLayout = passLayout;
     this.bindings = bindings;
   }
@@ -36,7 +42,8 @@ export class DirectLightPass implements RenderPassNode {
     device: GPUDevice,
     cache: PipelineCache,
     layouts: SharedLayouts,
-    bindings: BindGroupProvider
+    bindings: BindGroupProvider,
+    wantReference: () => boolean
   ): Promise<DirectLightPass> {
     const passLayout = device.createBindGroupLayout({
       label: 'Layout-DirectLightPass-Group3',
@@ -44,7 +51,7 @@ export class DirectLightPass implements RenderPassNode {
         {
           binding: 0,
           visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: 'write-only', format: 'rgba16float' },
+          storageTexture: { access: 'write-only', format: 'rgba32float' },
         },
         {
           binding: 1,
@@ -76,7 +83,11 @@ export class DirectLightPass implements RenderPassNode {
       compute: { module, entryPoint: 'main' },
     });
 
-    return new DirectLightPass(pipeline, passLayout, bindings);
+    const refPipeline = await cache.getOrCreateComputePipeline('DirectLightReference', {
+      layout: pipelineLayout,
+      compute: { module, entryPoint: 'main', constants: { TRACE_REFERENCE: 1 } },
+    });
+    return new DirectLightPass(pipeline, refPipeline, wantReference, passLayout, bindings);
   }
 
   public execute(ctx: FramePassContext): void {
@@ -95,7 +106,7 @@ export class DirectLightPass implements RenderPassNode {
         | GPUComputePassTimestampWrites
         | undefined,
     });
-    pass.setPipeline(this.pipeline);
+    pass.setPipeline(this.wantReference() ? this.refPipeline : this.pipeline);
     pass.setBindGroup(0, this.bindings.getFrameBindGroup());
     pass.setBindGroup(1, this.bindings.getSceneBindGroup());
     pass.setBindGroup(2, this.bindings.getGBufferBindGroup(ctx.currPingPong));

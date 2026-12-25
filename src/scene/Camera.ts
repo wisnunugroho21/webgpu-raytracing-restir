@@ -12,8 +12,7 @@ export interface CameraState {
 
 /**
  * Immutable per-frame camera matrices uploaded into `FrameUniforms`.
- * Keeping unjittered current and previous `ViewProj` matrices separate from the
- * jittered primary projection guarantees zero sub-pixel jitter bleed into motion vectors.
+ * Previous projection matches the actual rasterized depth and motion history.
  */
 export interface CameraSnapshot {
   readonly viewProj: Float32Array;
@@ -27,6 +26,7 @@ export interface CameraSnapshot {
   readonly near: number;
   readonly far: number;
   readonly movedThisFrame: boolean;
+  readonly hasPreviousProjection: boolean;
 }
 
 /** Period of the Halton(2, 3) sub-pixel anti-aliasing jitter sequence. */
@@ -49,7 +49,7 @@ function halton(index: number, base: number): number {
 
 /**
  * Interactive Orbit + Pan + Zoom + WASD Camera using WebGPU 0..1 clip-space depth.
- * Tracks unjittered current and previous ViewProj matrices for accurate motion vectors.
+ * Tracks the actual current and previous raster projections.
  */
 export class Camera {
   public target = vec3.create(0, 1.0, 0);
@@ -61,7 +61,7 @@ export class Camera {
   public far = 200.0;
 
   private aspect = 16 / 9;
-  private prevUnjitteredViewProj = mat4.identity() as Float32Array;
+  private prevRasterViewProj = mat4.identity() as Float32Array;
   private prevCameraPosition = vec3.create(0, 1.0, 4.4) as Float32Array;
   private hasPrevMatrix = false;
   private dirty = true;
@@ -215,15 +215,16 @@ export class Camera {
     const invViewProj = mat4.inverse(viewProj) as Float32Array;
 
     const prevViewProj = this.hasPrevMatrix
-      ? (mat4.clone(this.prevUnjitteredViewProj) as Float32Array)
-      : (mat4.clone(unjitteredViewProj) as Float32Array);
+      ? (mat4.clone(this.prevRasterViewProj) as Float32Array)
+      : (mat4.clone(viewProj) as Float32Array);
     const invPrevViewProj = mat4.inverse(prevViewProj) as Float32Array;
     const prevPosition = this.hasPrevMatrix
       ? new Float32Array(this.prevCameraPosition)
       : new Float32Array(position);
 
     const movedThisFrame = this.dirty;
-    this.prevUnjitteredViewProj = mat4.clone(unjitteredViewProj) as Float32Array;
+    const hasPreviousProjection = this.hasPrevMatrix;
+    this.prevRasterViewProj = mat4.clone(viewProj) as Float32Array;
     this.prevCameraPosition = new Float32Array(position);
     this.hasPrevMatrix = true;
     this.dirty = false;
@@ -240,6 +241,7 @@ export class Camera {
       near: this.near,
       far: this.far,
       movedThisFrame,
+      hasPreviousProjection,
     };
   }
 }

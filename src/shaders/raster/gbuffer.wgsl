@@ -17,7 +17,7 @@ struct VertexOutput {
     @location(1) worldNormal : vec3<f32>,
     @location(2) worldTangent : vec4<f32>,
     @location(3) uv : vec2<f32>,
-    @location(4) currUnjitteredClip : vec4<f32>,
+    @location(4) currRasterClip : vec4<f32>,
     @location(5) prevClip : vec4<f32>,
     @location(6) @interpolate(flat) materialId : u32,
     @location(7) @interpolate(flat) instanceId : u32,
@@ -52,7 +52,7 @@ fn vs_main(in : VertexInput) -> VertexOutput {
         in.tangent.w
     );
     out.uv = vec2<f32>(in.pos_uvX.w, in.norm_uvY.w);
-    out.currUnjitteredClip = frame.unjitteredViewProj * worldPos4;
+    out.currRasterClip = out.clipPos;
     out.prevClip = frame.prevViewProj * prevWorldPos4;
     out.materialId = inst.materialId;
     out.instanceId = inst.instanceId;
@@ -105,9 +105,9 @@ fn fs_main(in : VertexOutput) -> GBufferOutput {
         N = safeNormalize(T * mapN.x + B * mapN.y + N * mapN.z);
     }
 
-    // Compute unjittered screen-space velocity (`currUV - prevUV`) for temporal reprojection
+    // Compute raster-space velocity (`currUV - prevUV`) for temporal reprojection
     // in both ReSTIR PT Temporal Reuse and SVGF Temporal Accumulation.
-    let currNdc = in.currUnjitteredClip.xy / max(abs(in.currUnjitteredClip.w), 1e-6);
+    let currNdc = in.currRasterClip.xy / max(abs(in.currRasterClip.w), 1e-6);
     let prevNdc = in.prevClip.xy / max(abs(in.prevClip.w), 1e-6);
     let currUv = vec2<f32>(currNdc.x * 0.5 + 0.5, 0.5 - currNdc.y * 0.5);
     let prevUv = vec2<f32>(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);

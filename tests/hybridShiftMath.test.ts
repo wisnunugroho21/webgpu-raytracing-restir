@@ -85,9 +85,10 @@ describe('ReSTIR PT Hybrid Shift Invertibility & Generalized Pairwise MIS', () =
     expect(mQ + mP).toBeCloseTo(1.0, 6);
   });
 
-  it('satisfies Defensive Pairwise MIS exact 1/K pair sum across K spatial neighbors', () => {
+  it('reserves a canonical share and partitions the remainder across pairs', () => {
     const K = 3;
     const invK = 1 / K;
+    const canonicalShare = 1 / (K + 1);
     const cP = 15;
     const cQ = 20;
     const pdfP = 0.95;
@@ -95,8 +96,10 @@ describe('ReSTIR PT Hybrid Shift Invertibility & Generalized Pairwise MIS', () =
     const jQtoP = 1.62;
     const jPtoQ = 1 / jQtoP;
 
-    const mQ = invK * grisBalanceMisWeight(cQ, pdfQ, cP * invK, pdfP, jQtoP);
-    const mPi = invK * grisBalanceMisWeight(cP * invK, pdfP, cQ, pdfQ, jPtoQ);
-    expect(mQ + mPi).toBeCloseTo(invK, 6);
+    const mQ = canonicalShare * grisBalanceMisWeight(cQ, pdfQ, cP * invK, pdfP, jQtoP);
+    const mPi = canonicalShare * grisBalanceMisWeight(cP * invK, pdfP, cQ, pdfQ, jPtoQ);
+    expect(canonicalShare + K * (mQ + mPi)).toBeCloseTo(1, 6);
+    const equalCenterWeight = canonicalShare + K * canonicalShare * grisBalanceMisWeight(invK, 1, 1, 1, 1);
+    expect(equalCenterWeight).toBeCloseTo(7 / 16, 6);
   });
 });

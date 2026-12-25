@@ -113,6 +113,7 @@ export function createSharedBindGroupLayouts(device: GPUDevice): SharedLayouts {
         visibility: GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT,
         texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
       },
+      { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth', viewDimension: '2d' } },
     ],
   });
 
@@ -187,9 +188,10 @@ export function createGBufferBindGroupPair(
         { binding: 1, resource: r.gbufferAlbedoMetallicView[currIdx] },
         { binding: 2, resource: r.gbufferMotionMetaView },
         { binding: 3, resource: r.gbufferEmissiveView },
-        { binding: 4, resource: r.depthView },
+        { binding: 4, resource: r.depthViews[currIdx] },
         { binding: 5, resource: r.gbufferNormalRoughDepthView[prevIdx] },
         { binding: 6, resource: r.gbufferAlbedoMetallicView[prevIdx] },
+        { binding: 7, resource: r.depthViews[prevIdx] },
       ],
     });
   };

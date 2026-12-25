@@ -12,43 +12,39 @@
 @group(2) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
 @group(2) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
-@group(3) @binding(0) var directLightOut : texture_storage_2d<rgba16float, write>;
+override TRACE_REFERENCE : bool = false;
+
+@group(3) @binding(0) var directLightOut : texture_storage_2d<rgba32float, write>;
 @group(3) @binding(1) var referenceAccumPrev : texture_2d<f32>;
 @group(3) @binding(2) var referenceAccumOut : texture_storage_2d<rgba32float, write>;
 
-// Progressive unbiased multi-bounce Monte Carlo path tracer used as ground-truth
-// reference (`referenceMode` / `splitReference`) to validate ReSTIR PT convergence and energy conservation.
+// Independently sample the same raster primary and finite-depth transport
+// as the ReSTIR estimator. This makes the A/B comparison use the same pixel domain.
 fn traceReferencePath(
     pixel : vec2<u32>,
     res : vec2<f32>,
     rng : ptr<function, u32>
 ) -> vec3<f32> {
-    let jitter = randVec2(rng);
-    let uv = (vec2<f32>(pixel) + jitter) / res;
-    let worldNear = reconstructWorldPos(uv, 0.0, frame.invViewProj);
-    let worldFar = reconstructWorldPos(uv, 0.999, frame.invViewProj);
-    var rayOrig = frame.cameraPos_near.xyz;
-    var rayDir = safeNormalize(worldFar - worldNear);
-
-    var radiance = vec3<f32>(0.0);
+    let coord = vec2<i32>(pixel);
+    let uv = (vec2<f32>(pixel) + 0.5) / res;
+    let gb = textureLoad(gbNormalRoughDepth, coord, 0);
+    if (gb.w <= 0.0) {
+        return evaluateHdriEnv(safeNormalize(reconstructWorldPos(uv, 0.999, frame.invViewProj) - frame.cameraPos_near.xyz));
+    }
+    let albedo = textureLoad(gbAlbedoMetallic, coord, 0);
+    var surf : SurfaceData;
+    surf.position = reconstructWorldPos(uv, textureLoad(gbDepth, coord, 0), frame.invViewProj);
+    surf.shadingNormal = octDecode(gb.xy);
+    surf.geoNormal = surf.shadingNormal;
+    surf.albedo = albedo.rgb;
+    surf.metallic = albedo.a;
+    surf.roughness = gb.z;
+    var V = safeNormalize(frame.cameraPos_near.xyz - surf.position);
+    var radiance = textureLoad(gbEmissive, coord, 0).rgb;
     var throughput = vec3<f32>(1.0);
     let maxBounces = clamp(frame.sceneCounts.z, 1u, 6u);
 
     for (var bounce : u32 = 0u; bounce <= maxBounces; bounce = bounce + 1u) {
-        let hit = traceClosestHit(rayOrig, rayDir, RAY_T_MAX);
-        if (!hit.hit) {
-            radiance += throughput * evaluateHdriEnv(rayDir);
-            break;
-        }
-
-        let surf = evaluateHitSurface(hit, rayDir);
-        let V = -rayDir;
-
-        // Add direct emission only on primary hit (subsequent hits are accounted by NEE)
-        if (bounce == 0u) {
-            radiance += throughput * surf.emissive;
-        }
-
         // Next Event Estimation (Emissive Alias Table + Sun)
         let direct = evaluateDirectLighting(
             surf.position,
@@ -76,7 +72,7 @@ fn traceReferencePath(
             randF32(rng),
             randVec2(rng)
         );
-        if (bsdf.pdf <= 1e-6) {
+        if (bsdf.pdf <= 0.0) {
             break;
         }
 
@@ -91,8 +87,13 @@ fn traceReferencePath(
             throughput = throughput / pSurvive;
         }
 
-        rayOrig = offsetRayOrigin(surf.position, surf.geoNormal);
-        rayDir = bsdf.dir;
+        let hit = traceClosestHit(offsetRayOrigin(surf.position, surf.geoNormal), bsdf.dir, RAY_T_MAX);
+        if (!hit.hit) {
+            radiance += throughput * evaluateHdriEnv(bsdf.dir);
+            break;
+        }
+        surf = evaluateHitSurface(hit, bsdf.dir);
+        V = -bsdf.dir;
     }
 
     return sanitizeRadiance(radiance);
@@ -116,8 +117,9 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     // Progressive Ground-Truth Reference Path Tracer (active in reference mode or split-screen)
     let wantReference = (flags & RESTIR_FLAG_REFERENCE_MODE) != 0u || debugMode == 8u;
-    if (wantReference) {
-        let sampleRad = traceReferencePath(gid.xy, res, &rng);
+    if (TRACE_REFERENCE && wantReference) {
+        var referenceRng = initRng(gid.xy, frame.resolution_frame_accum.z, 149u);
+        let sampleRad = traceReferencePath(gid.xy, res, &referenceRng);
         let accumCount = frame.resolution_frame_accum.w;
         var accum : vec3<f32>;
         if (accumCount <= 1u) {

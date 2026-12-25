@@ -1,309 +1,126 @@
-// ============================================================================
-// Short-Stack Two-Level BVH Traversal (TLAS -> Instanced BLAS) + Surface Eval
-// ============================================================================
-
+// Depth-first threaded TLAS and BLAS traversal. Each node is loaded once;
+// escape indices prune whole subtrees without per-ray local memory stacks.
 #include "../common/bindings.wgsl"
 #include "./intersect.wgsl"
 
-const BVH_STACK_SIZE : u32 = 24u;
-
 fn safeInvDir(d : vec3<f32>) -> vec3<f32> {
-    let sx = select(d.x, select(-1e-8, 1e-8, d.x >= 0.0), abs(d.x) < 1e-8);
-    let sy = select(d.y, select(-1e-8, 1e-8, d.y >= 0.0), abs(d.y) < 1e-8);
-    let sz = select(d.z, select(-1e-8, 1e-8, d.z >= 0.0), abs(d.z) < 1e-8);
-    return vec3<f32>(1.0 / sx, 1.0 / sy, 1.0 / sz);
+    let tiny = select(vec3<f32>(-1e-8), vec3<f32>(1e-8), d >= vec3<f32>(0.0));
+    return vec3<f32>(1.0) / select(d, tiny, abs(d) < vec3<f32>(1e-8));
 }
 
-// Traverses an instance's object-space BLAS using a fixed 24-deep thread-local stack.
-// Always visits the closer child AABB first and pushes the farther child so `bestHit.t`
-// shrinks aggressively, pruning distant subtrees early.
+fn treeEnd(rootIdx : u32) -> u32 {
+    let root = bvhNodes[rootIdx];
+    return select(root.leftOrFirst, rootIdx + 1u, root.triCount > 0u);
+}
+
 fn traverseBlasClosest(
-    inst : InstanceDescriptor,
-    localOrigin : vec3<f32>,
-    localDir : vec3<f32>,
-    bestHit : ptr<function, HitInfo>
+    inst : InstanceDescriptor, origin : vec3<f32>, dir : vec3<f32>,
+    best : ptr<function, HitInfo>
 ) {
-    let invDir = safeInvDir(localDir);
-    var stack : array<u32, 24>;
-    var sp : u32 = 0u;
-    var nodeIdx : u32 = inst.blasRootOffset;
-
-    let root = bvhNodes[nodeIdx];
-    if (intersectAabb(localOrigin, invDir, root.aabbMin, root.aabbMax, (*bestHit).t) >= (*bestHit).t) {
-        return;
-    }
-
-    loop {
-        (*bestHit).nodesVisited += 1u;
-        let node = bvhNodes[nodeIdx];
-
+    let invDir = safeInvDir(dir);
+    let end = treeEnd(inst.blasRootOffset);
+    var idx = inst.blasRootOffset;
+    while (idx < end) {
+        let node = bvhNodes[idx];
+        (*best).nodesVisited += 1u;
+        let hitBox = intersectAabb(origin, invDir, node.aabbMin, node.aabbMax, (*best).t) < (*best).t;
+        if (!hitBox) {
+            idx = select(node.leftOrFirst, idx + 1u, node.triCount > 0u);
+            continue;
+        }
         if (node.triCount > 0u) {
-            let firstTri = node.leftOrFirst;
-            for (var i : u32 = 0u; i < node.triCount; i = i + 1u) {
-                let triIdx = firstTri + i;
-                let idxBase = inst.indexOffset + triIdx * 3u;
-                let v0 = vertices[inst.vertexOffset + indices[idxBase]].pos_uvX.xyz;
-                let v1 = vertices[inst.vertexOffset + indices[idxBase + 1u]].pos_uvX.xyz;
-                let v2 = vertices[inst.vertexOffset + indices[idxBase + 2u]].pos_uvX.xyz;
-
-                let th = intersectTriangle(localOrigin, localDir, v0, v1, v2, 1e-4, (*bestHit).t);
+            for (var i = 0u; i < node.triCount; i += 1u) {
+                let tri = node.leftOrFirst + i;
+                let base = inst.indexOffset + tri * 3u;
+                let v0 = vertices[inst.vertexOffset + indices[base]].pos_uvX.xyz;
+                let v1 = vertices[inst.vertexOffset + indices[base + 1u]].pos_uvX.xyz;
+                let v2 = vertices[inst.vertexOffset + indices[base + 2u]].pos_uvX.xyz;
+                let th = intersectTriangle(origin, dir, v0, v1, v2, 1e-4, (*best).t);
                 if (th.hit) {
-                    (*bestHit).t = th.t;
-                    (*bestHit).u = th.u;
-                    (*bestHit).v = th.v;
-                    (*bestHit).instanceSlot = inst.instanceId;
-                    (*bestHit).triIndex = triIdx;
-                    (*bestHit).hit = true;
+                    (*best).t = th.t;
+                    (*best).u = th.u;
+                    (*best).v = th.v;
+                    (*best).instanceSlot = inst.instanceId;
+                    (*best).triIndex = tri;
+                    (*best).hit = true;
                 }
-            }
-
-            if (sp == 0u) {
-                break;
-            }
-            sp -= 1u;
-            nodeIdx = stack[sp];
-        } else {
-            let leftIdx = node.leftOrFirst;
-            let rightIdx = leftIdx + 1u;
-            let leftNode = bvhNodes[leftIdx];
-            let rightNode = bvhNodes[rightIdx];
-
-            let tLeft = intersectAabb(localOrigin, invDir, leftNode.aabbMin, leftNode.aabbMax, (*bestHit).t);
-            let tRight = intersectAabb(localOrigin, invDir, rightNode.aabbMin, rightNode.aabbMax, (*bestHit).t);
-
-            let hitLeft = tLeft < (*bestHit).t;
-            let hitRight = tRight < (*bestHit).t;
-
-            if (hitLeft && hitRight) {
-                let nearChild = select(rightIdx, leftIdx, tLeft < tRight);
-                let farChild = select(leftIdx, rightIdx, tLeft < tRight);
-                if (sp < BVH_STACK_SIZE) {
-                    stack[sp] = farChild;
-                    sp += 1u;
-                }
-                nodeIdx = nearChild;
-            } else if (hitLeft) {
-                nodeIdx = leftIdx;
-            } else if (hitRight) {
-                nodeIdx = rightIdx;
-            } else {
-                if (sp == 0u) {
-                    break;
-                }
-                sp -= 1u;
-                nodeIdx = stack[sp];
             }
         }
+        idx += 1u;
     }
 }
 
-// Two-level world-space closest-hit ray query: traverses TLAS nodes `[0..MAX_TLAS_NODES)`,
-// transforms the ray into object space via `worldToObject` at each leaf instance, and
-// invokes `traverseBlasClosest()` (sharing the same `t` parameter because `localDir` is
-// intentionally unnormalized).
 fn traceClosestHit(worldOrigin : vec3<f32>, worldDir : vec3<f32>, tMax : f32) -> HitInfo {
     var best : HitInfo;
     best.t = tMax;
-    best.u = 0.0;
-    best.v = 0.0;
-    best.instanceSlot = 0u;
-    best.triIndex = 0u;
-    best.hit = false;
-    best.nodesVisited = 0u;
-
-    if (frame.sceneCounts.y == 0u) {
-        return best;
-    }
+    if (frame.sceneCounts.y == 0u) { return best; }
 
     let invDir = safeInvDir(worldDir);
-    var tlasStack : array<u32, 24>;
-    var sp : u32 = 0u;
-    var nodeIdx : u32 = 0u;
-
-    let root = bvhNodes[0u];
-    if (intersectAabb(worldOrigin, invDir, root.aabbMin, root.aabbMax, best.t) >= best.t) {
-        return best;
-    }
-
-    loop {
+    let end = treeEnd(0u);
+    var idx = 0u;
+    while (idx < end) {
+        let node = bvhNodes[idx];
         best.nodesVisited += 1u;
-        let node = bvhNodes[nodeIdx];
-
+        let hitBox = intersectAabb(worldOrigin, invDir, node.aabbMin, node.aabbMax, best.t) < best.t;
+        if (!hitBox) {
+            idx = select(node.leftOrFirst, idx + 1u, node.triCount > 0u);
+            continue;
+        }
         if (node.triCount > 0u) {
             let inst = instances[node.leftOrFirst];
-            let localOrigin = (inst.worldToObject * vec4<f32>(worldOrigin, 1.0)).xyz;
-            let localDir = (inst.worldToObject * vec4<f32>(worldDir, 0.0)).xyz;
-            traverseBlasClosest(inst, localOrigin, localDir, &best);
-
-            if (sp == 0u) {
-                break;
-            }
-            sp -= 1u;
-            nodeIdx = tlasStack[sp];
-        } else {
-            let leftIdx = node.leftOrFirst;
-            let rightIdx = leftIdx + 1u;
-            let leftNode = bvhNodes[leftIdx];
-            let rightNode = bvhNodes[rightIdx];
-
-            let tLeft = intersectAabb(worldOrigin, invDir, leftNode.aabbMin, leftNode.aabbMax, best.t);
-            let tRight = intersectAabb(worldOrigin, invDir, rightNode.aabbMin, rightNode.aabbMax, best.t);
-
-            let hitLeft = tLeft < best.t;
-            let hitRight = tRight < best.t;
-
-            if (hitLeft && hitRight) {
-                let nearChild = select(rightIdx, leftIdx, tLeft < tRight);
-                let farChild = select(leftIdx, rightIdx, tLeft < tRight);
-                if (sp < BVH_STACK_SIZE) {
-                    tlasStack[sp] = farChild;
-                    sp += 1u;
-                }
-                nodeIdx = nearChild;
-            } else if (hitLeft) {
-                nodeIdx = leftIdx;
-            } else if (hitRight) {
-                nodeIdx = rightIdx;
-            } else {
-                if (sp == 0u) {
-                    break;
-                }
-                sp -= 1u;
-                nodeIdx = tlasStack[sp];
-            }
+            let origin = (inst.worldToObject * vec4<f32>(worldOrigin, 1.0)).xyz;
+            let dir = (inst.worldToObject * vec4<f32>(worldDir, 0.0)).xyz;
+            traverseBlasClosest(inst, origin, dir, &best);
         }
+        idx += 1u;
     }
-
     return best;
 }
 
-fn traverseBlasAnyHit(
-    inst : InstanceDescriptor,
-    localOrigin : vec3<f32>,
-    localDir : vec3<f32>,
-    maxDist : f32
-) -> bool {
-    let invDir = safeInvDir(localDir);
-    var stack : array<u32, 24>;
-    var sp : u32 = 0u;
-    var nodeIdx : u32 = inst.blasRootOffset;
-
-    let root = bvhNodes[nodeIdx];
-    if (intersectAabb(localOrigin, invDir, root.aabbMin, root.aabbMax, maxDist) >= maxDist) {
-        return false;
-    }
-
-    loop {
-        let node = bvhNodes[nodeIdx];
+fn traverseBlasAnyHit(inst : InstanceDescriptor, origin : vec3<f32>, dir : vec3<f32>, maxDist : f32) -> bool {
+    let invDir = safeInvDir(dir);
+    let end = treeEnd(inst.blasRootOffset);
+    var idx = inst.blasRootOffset;
+    while (idx < end) {
+        let node = bvhNodes[idx];
+        let hitBox = intersectAabb(origin, invDir, node.aabbMin, node.aabbMax, maxDist) < maxDist;
+        if (!hitBox) {
+            idx = select(node.leftOrFirst, idx + 1u, node.triCount > 0u);
+            continue;
+        }
         if (node.triCount > 0u) {
-            let firstTri = node.leftOrFirst;
-            for (var i : u32 = 0u; i < node.triCount; i = i + 1u) {
-                let triIdx = firstTri + i;
-                let idxBase = inst.indexOffset + triIdx * 3u;
-                let v0 = vertices[inst.vertexOffset + indices[idxBase]].pos_uvX.xyz;
-                let v1 = vertices[inst.vertexOffset + indices[idxBase + 1u]].pos_uvX.xyz;
-                let v2 = vertices[inst.vertexOffset + indices[idxBase + 2u]].pos_uvX.xyz;
-
-                let th = intersectTriangle(localOrigin, localDir, v0, v1, v2, 1e-4, maxDist);
-                if (th.hit) {
-                    return true;
-                }
-            }
-            if (sp == 0u) {
-                break;
-            }
-            sp -= 1u;
-            nodeIdx = stack[sp];
-        } else {
-            let leftIdx = node.leftOrFirst;
-            let rightIdx = leftIdx + 1u;
-            let leftNode = bvhNodes[leftIdx];
-            let rightNode = bvhNodes[rightIdx];
-
-            let hitLeft = intersectAabb(localOrigin, invDir, leftNode.aabbMin, leftNode.aabbMax, maxDist) < maxDist;
-            let hitRight = intersectAabb(localOrigin, invDir, rightNode.aabbMin, rightNode.aabbMax, maxDist) < maxDist;
-
-            if (hitLeft && hitRight) {
-                if (sp < BVH_STACK_SIZE) {
-                    stack[sp] = rightIdx;
-                    sp += 1u;
-                }
-                nodeIdx = leftIdx;
-            } else if (hitLeft) {
-                nodeIdx = leftIdx;
-            } else if (hitRight) {
-                nodeIdx = rightIdx;
-            } else {
-                if (sp == 0u) {
-                    break;
-                }
-                sp -= 1u;
-                nodeIdx = stack[sp];
+            for (var i = 0u; i < node.triCount; i += 1u) {
+                let base = inst.indexOffset + (node.leftOrFirst + i) * 3u;
+                let v0 = vertices[inst.vertexOffset + indices[base]].pos_uvX.xyz;
+                let v1 = vertices[inst.vertexOffset + indices[base + 1u]].pos_uvX.xyz;
+                let v2 = vertices[inst.vertexOffset + indices[base + 2u]].pos_uvX.xyz;
+                if (intersectTriangle(origin, dir, v0, v1, v2, 1e-4, maxDist).hit) { return true; }
             }
         }
+        idx += 1u;
     }
     return false;
 }
 
-/**
- * Early-exit visibility ray test (returns true if OCCLUDED between origin and maxDist).
- */
 fn traceAnyHitShadow(worldOrigin : vec3<f32>, worldDir : vec3<f32>, maxDist : f32) -> bool {
-    if (frame.sceneCounts.y == 0u || maxDist <= 2e-4) {
-        return false;
-    }
-
+    if (frame.sceneCounts.y == 0u || maxDist <= 2e-4) { return false; }
     let invDir = safeInvDir(worldDir);
-    var tlasStack : array<u32, 24>;
-    var sp : u32 = 0u;
-    var nodeIdx : u32 = 0u;
-
-    let root = bvhNodes[0u];
-    if (intersectAabb(worldOrigin, invDir, root.aabbMin, root.aabbMax, maxDist) >= maxDist) {
-        return false;
-    }
-
-    loop {
-        let node = bvhNodes[nodeIdx];
+    let end = treeEnd(0u);
+    var idx = 0u;
+    while (idx < end) {
+        let node = bvhNodes[idx];
+        let hitBox = intersectAabb(worldOrigin, invDir, node.aabbMin, node.aabbMax, maxDist) < maxDist;
+        if (!hitBox) {
+            idx = select(node.leftOrFirst, idx + 1u, node.triCount > 0u);
+            continue;
+        }
         if (node.triCount > 0u) {
             let inst = instances[node.leftOrFirst];
-            let localOrigin = (inst.worldToObject * vec4<f32>(worldOrigin, 1.0)).xyz;
-            let localDir = (inst.worldToObject * vec4<f32>(worldDir, 0.0)).xyz;
-            if (traverseBlasAnyHit(inst, localOrigin, localDir, maxDist)) {
-                return true;
-            }
-            if (sp == 0u) {
-                break;
-            }
-            sp -= 1u;
-            nodeIdx = tlasStack[sp];
-        } else {
-            let leftIdx = node.leftOrFirst;
-            let rightIdx = leftIdx + 1u;
-            let leftNode = bvhNodes[leftIdx];
-            let rightNode = bvhNodes[rightIdx];
-
-            let hitLeft = intersectAabb(worldOrigin, invDir, leftNode.aabbMin, leftNode.aabbMax, maxDist) < maxDist;
-            let hitRight = intersectAabb(worldOrigin, invDir, rightNode.aabbMin, rightNode.aabbMax, maxDist) < maxDist;
-
-            if (hitLeft && hitRight) {
-                if (sp < BVH_STACK_SIZE) {
-                    tlasStack[sp] = rightIdx;
-                    sp += 1u;
-                }
-                nodeIdx = leftIdx;
-            } else if (hitLeft) {
-                nodeIdx = leftIdx;
-            } else if (hitRight) {
-                nodeIdx = rightIdx;
-            } else {
-                if (sp == 0u) {
-                    break;
-                }
-                sp -= 1u;
-                nodeIdx = tlasStack[sp];
-            }
+            let origin = (inst.worldToObject * vec4<f32>(worldOrigin, 1.0)).xyz;
+            let dir = (inst.worldToObject * vec4<f32>(worldDir, 0.0)).xyz;
+            if (traverseBlasAnyHit(inst, origin, dir, maxDist)) { return true; }
         }
+        idx += 1u;
     }
     return false;
 }

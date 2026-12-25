@@ -9,73 +9,113 @@
 #include "./pt_rng.wgsl"
 #include "./pt_classify.wgsl"
 
-// Deterministically evaluates NEE at a replayed glossy vertex when `rcType == RC_TYPE_PURE_REPLAY`
-// using the exact same dimension-strided random floats used in `pt_initial.wgsl`.
-fn evalDeterministicNeeForReplay(
+struct DeterministicLightHit {
     pos : vec3<f32>,
-    geoN : vec3<f32>,
-    shadeN : vec3<f32>,
-    V : vec3<f32>,
-    albedo : vec3<f32>,
-    metallic : f32,
-    roughness : f32,
+    normal : vec3<f32>,
+    dir : vec3<f32>,
+    dist : f32,
+    radiance : vec3<f32>,
+    pdfSolid : f32,
+    valid : bool,
+};
+
+fn sampleDeterministicEmissive(
+    shadePos : vec3<f32>,
     initSeed : u32,
     bounce : u32
+) -> DeterministicLightHit {
+    var out : DeterministicLightHit;
+    out.valid = false;
+    out.pos = vec3<f32>(0.0);
+    out.normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.dir = vec3<f32>(0.0, 1.0, 0.0);
+    out.dist = 0.0;
+    out.radiance = vec3<f32>(0.0);
+    out.pdfSolid = 0.0;
+
+    let count = frame.sceneCounts.x;
+    if (count == 0u) {
+        return out;
+    }
+
+    let uCol = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COL);
+    let uCoin = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COIN);
+    let col = min(count - 1u, u32(floor(uCol * f32(count))));
+    var tri = emissiveTris[col];
+    if (uCoin >= tri.radiance_prob.w) {
+        let aliasIdx = min(count - 1u, bitcast<u32>(tri.e2_alias.w));
+        tri = emissiveTris[aliasIdx];
+    }
+
+    let uTri = sampleBounceVec2(initSeed, bounce, RNG_DIM_NEE_TRI_U, RNG_DIM_NEE_TRI_V);
+    let su = sqrt(clamp(uTri.x, 0.0, 1.0));
+    let b0 = 1.0 - su;
+    let b1 = uTri.y * su;
+    let lightPos = tri.v0_area.xyz + tri.e1_pmf.xyz * b0 + tri.e2_alias.xyz * b1;
+
+    let toLight = lightPos - shadePos;
+    let distSq = dot(toLight, toLight);
+    if (distSq <= 0.0) {
+        return out;
+    }
+    let dist = sqrt(distSq);
+    let dir = toLight / dist;
+    let lightN = safeNormalize(cross(tri.e1_pmf.xyz, tri.e2_alias.xyz));
+    let cosLight = abs(dot(lightN, -dir));
+    if (cosLight <= 0.0) {
+        return out;
+    }
+
+    let area = tri.v0_area.w;
+    let pmf = tri.e1_pmf.w;
+    let pdfSolid = ((pmf / area) * distSq) / cosLight;
+    if (pdfSolid <= 0.0) {
+        return out;
+    }
+
+    out.pos = lightPos;
+    out.normal = lightN;
+    out.dir = dir;
+    out.dist = dist;
+    out.radiance = tri.radiance_prob.xyz;
+    out.pdfSolid = pdfSolid;
+    out.valid = true;
+    return out;
+}
+
+// The selected light strategy is part of the path identity.
+fn deterministicSunDirection(seed : u32, bounce : u32) -> vec3<f32> {
+    let basis = buildOrthonormalBasis(safeNormalize(frame.sunDir_intensity.xyz));
+    let u = sampleBounceVec2(seed, bounce, RNG_DIM_SUN_U1, RNG_DIM_SUN_U2);
+    let disk = vogelDiskSample(0u, 1u, u.x * TWO_PI) * 0.018 * sqrt(u.y);
+    return safeNormalize(basis * vec3<f32>(disk, 1.0));
+}
+
+fn evalDeterministicNeeForReplay(
+    surf : SurfaceData, V : vec3<f32>, seed : u32, bounce : u32, kind : u32
 ) -> vec3<f32> {
-    var total = vec3<f32>(0.0);
-    let rayOrig = offsetRayOrigin(pos, geoN);
-
-    if (frame.sceneCounts.x > 0u) {
-        let count = frame.sceneCounts.x;
-        let uCol = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COL);
-        let uCoin = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COIN);
-        let col = min(count - 1u, u32(floor(uCol * f32(count))));
-        var tri = emissiveTris[col];
-        if (uCoin >= tri.radiance_prob.w) {
-            let aliasIdx = min(count - 1u, bitcast<u32>(tri.e2_alias.w));
-            tri = emissiveTris[aliasIdx];
+    let origin = offsetRayOrigin(surf.position, surf.geoNormal);
+    if (kind == REPLAY_EMISSIVE) {
+        let light = sampleDeterministicEmissive(surf.position, seed, bounce);
+        if (!light.valid || isReconnectableEdge(surf.roughness, 1.0, light.dist, frame.ptParams.x, frame.ptParams.y)) {
+            return vec3<f32>(0.0);
         }
-
-        let uTri = sampleBounceVec2(initSeed, bounce, RNG_DIM_NEE_TRI_U, RNG_DIM_NEE_TRI_V);
-        let su = sqrt(clamp(uTri.x, 0.0, 1.0));
-        let b0 = 1.0 - su;
-        let b1 = uTri.y * su;
-        let lightPos = tri.v0_area.xyz + tri.e1_pmf.xyz * b0 + tri.e2_alias.xyz * b1;
-
-        let toLight = lightPos - pos;
-        let distSq = dot(toLight, toLight);
-        if (distSq > 1e-6) {
-            let dist = sqrt(distSq);
-            let dir = toLight / dist;
-            let NdotL = dot(shadeN, dir);
-            let lightN = safeNormalize(cross(tri.e1_pmf.xyz, tri.e2_alias.xyz));
-            let cosLight = abs(dot(lightN, -dir));
-            if (NdotL > 1e-4 && cosLight > 1e-4) {
-                let area = max(tri.v0_area.w, 1e-6);
-                let pmf = max(tri.e1_pmf.w, 1e-7);
-                let pdfSolid = ((pmf / area) * distSq) / cosLight;
-                if (pdfSolid > 1e-6 && !traceAnyHitShadow(rayOrig, dir, dist - 2e-3)) {
-                    let fr = evalBsdf(shadeN, V, dir, albedo, metallic, roughness);
-                    total += (fr * tri.radiance_prob.xyz * NdotL) / pdfSolid;
-                }
-            }
+        let cosL = dot(surf.shadingNormal, light.dir);
+        if (cosL <= 0.0 || traceAnyHitShadow(origin, light.dir, light.dist - 2e-3)) {
+            return vec3<f32>(0.0);
+        }
+        return evalBsdf(surf.shadingNormal, V, light.dir, surf.albedo, surf.metallic, surf.roughness)
+            * light.radiance * cosL / light.pdfSolid;
+    }
+    if (kind == REPLAY_SUN && (frame.restirConfig.x & RESTIR_FLAG_SUN_LIGHT) != 0u) {
+        let dir = deterministicSunDirection(seed, bounce);
+        let cosL = dot(surf.shadingNormal, dir);
+        if (cosL > 0.0 && !traceAnyHitShadow(origin, dir, RAY_T_MAX)) {
+            return evalBsdf(surf.shadingNormal, V, dir, surf.albedo, surf.metallic, surf.roughness)
+                * frame.sunColor_exposure.rgb * frame.sunDir_intensity.w * cosL;
         }
     }
-
-    if ((frame.restirConfig.x & RESTIR_FLAG_SUN_LIGHT) != 0u && frame.sunDir_intensity.w > 1e-4) {
-        let sunBaseDir = safeNormalize(frame.sunDir_intensity.xyz);
-        let sunBasis = buildOrthonormalBasis(sunBaseDir);
-        let uSun = sampleBounceVec2(initSeed, bounce, RNG_DIM_SUN_U1, RNG_DIM_SUN_U2);
-        let disk = vogelDiskSample(0u, 1u, uSun.x * TWO_PI) * 0.018 * sqrt(uSun.y);
-        let sunDir = safeNormalize(sunBasis * vec3<f32>(disk.x, disk.y, 1.0));
-        let NdotL = dot(shadeN, sunDir);
-        if (NdotL > 1e-4 && !traceAnyHitShadow(rayOrig, sunDir, RAY_T_MAX)) {
-            let fr = evalBsdf(shadeN, V, sunDir, albedo, metallic, roughness);
-            total += fr * (frame.sunColor_exposure.rgb * frame.sunDir_intensity.w) * NdotL;
-        }
-    }
-
-    return sanitizeRadiance(total);
+    return vec3<f32>(0.0);
 }
 
 // Executes the invertible Hybrid Shift T_{q -> p}(R_q) onto `targetSurf` (x_1^p).
@@ -95,7 +135,7 @@ fn shiftPath(
     *outPrePos = targetSurf.position;
 
     let rcType = getPtRcType(srcR);
-    if (!targetSurf.valid || rcType == RC_TYPE_INVALID || srcR.targetPdf <= 1e-6) {
+    if (!targetSurf.valid || rcType == RC_TYPE_INVALID || srcR.targetPdf <= 0.0) {
         return result;
     }
 
@@ -103,7 +143,7 @@ fn shiftPath(
     let minDistance = frame.ptParams.y;
     let maxReplay = u32(clamp(frame.ptParams.z, 1.0, 5.0));
     let jacobianClamp = frame.tuningParams.x;
-    let enableVis = (frame.restirConfig.x & RESTIR_FLAG_VISIBILITY_CHECK) != 0u;
+    let enableReconnection = (frame.restirConfig.x & RESTIR_FLAG_VISIBILITY_CHECK) != 0u;
 
     let rcBounce = getPtRcBounce(srcR);
     let pathLen = getPtPathLen(srcR);
@@ -132,7 +172,7 @@ fn shiftPath(
             let uLobe = sampleBounceRand(initSeed, b, RNG_DIM_BSDF_LOBE);
             let uDir = sampleBounceVec2(initSeed, b, RNG_DIM_BSDF_U1, RNG_DIM_BSDF_U2);
             let bsdf = sampleBsdf(currShadeN, currV, currAlbedo, currMetal, currRough, uLobe, uDir);
-            if (bsdf.pdf <= 1e-6) {
+            if (bsdf.pdf <= 0.0) {
                 return result;
             }
 
@@ -142,10 +182,10 @@ fn shiftPath(
             let hit = traceClosestHit(offsetRayOrigin(currPos, currGeoN), bsdf.dir, RAY_T_MAX);
             if (!hit.hit) {
                 // Only valid if this pure replay path escaped on its exact canonical bounce
-                if (b == pathLen && srcR.rcRoughness < 0.0) {
+                if (b == pathLen && srcR.replayKind == REPLAY_SKY) {
                     let skyF = sanitizeRadiance(throughput * evaluateHdriEnv(bsdf.dir));
                     let pHat = luminance(skyF);
-                    if (pHat > 1e-6) {
+                    if (pHat > 0.0) {
                         result.pathF = skyF;
                         result.targetPdf = pHat;
                         result.jacobian = 1.0;
@@ -158,22 +198,15 @@ fn shiftPath(
             let surf = evaluateHitSurface(hit, bsdf.dir);
             // Bijection guard: if this replayed edge became reconnectable, it belongs
             // to the Surface Reconnection domain, not Pure Replay!
-            if (isReconnectableEdge(currRough, surf.roughness, hit.t, minRoughness, minDistance)) {
+            if (isReconnectableEdge(currRough, surf.roughness, length(surf.position - offsetRayOrigin(currPos, currGeoN)), minRoughness, minDistance)) {
                 return result;
             }
 
-            if (b == pathLen && srcR.rcRoughness >= 0.0) {
-                // Pure-replay NEE at final glossy vertex (only invertible if vertex stays non-rough)
-                if (surf.roughness >= minRoughness) {
-                    return result;
-                }
-                let nee = evalDeterministicNeeForReplay(
-                    surf.position, surf.geoNormal, surf.shadingNormal, -bsdf.dir,
-                    surf.albedo, surf.metallic, max(surf.roughness, 0.12), initSeed, b
-                );
+            if (b == pathLen && srcR.replayKind != REPLAY_SKY) {
+                let nee = evalDeterministicNeeForReplay(surf, -bsdf.dir, initSeed, b, srcR.replayKind);
                 let pathF = sanitizeRadiance(throughput * nee);
                 let pHat = luminance(pathF);
-                if (pHat > 1e-6) {
+                if (pHat > 0.0) {
                     result.pathF = pathF;
                     result.targetPdf = pHat;
                     result.jacobian = 1.0;
@@ -196,7 +229,7 @@ fn shiftPath(
     // ------------------------------------------------------------------------
     // Case B: Hybrid Shift (Optional Prefix Random Replay 1..k-2 + Reconnection x_{k-1} -> x_k)
     // ------------------------------------------------------------------------
-    if (rcBounce < 2u || rcBounce > maxReplay + 2u) {
+    if (!enableReconnection || rcBounce < 2u || rcBounce > maxReplay + 2u) {
         return result;
     }
 
@@ -216,7 +249,7 @@ fn shiftPath(
         let uLobe = sampleBounceRand(initSeed, b, RNG_DIM_BSDF_LOBE);
         let uDir = sampleBounceVec2(initSeed, b, RNG_DIM_BSDF_U1, RNG_DIM_BSDF_U2);
         let bsdf = sampleBsdf(preShadeN, preV, preAlbedo, preMetal, preRough, uLobe, uDir);
-        if (bsdf.pdf <= 1e-6) {
+        if (bsdf.pdf <= 0.0) {
             return result;
         }
 
@@ -230,7 +263,7 @@ fn shiftPath(
 
         let surf = evaluateHitSurface(hit, bsdf.dir);
         // Strict bijection guard: reject if the shifted prefix hits a reconnectable edge early!
-        if (isReconnectableEdge(preRough, surf.roughness, hit.t, minRoughness, minDistance)) {
+        if (isReconnectableEdge(preRough, surf.roughness, length(surf.position - offsetRayOrigin(prePos, preGeoN)), minRoughness, minDistance)) {
             return result;
         }
 
@@ -243,12 +276,14 @@ fn shiftPath(
         preRough = surf.roughness;
     }
 
-    *outPrePos = prePos;
+    let rayOrigin = offsetRayOrigin(prePos, preGeoN);
+    let connectionOrigin = select(rayOrigin, prePos, rcType == RC_TYPE_NEE_LIGHT);
+    *outPrePos = connectionOrigin;
 
     // Connect x_{k-1}^p -> x_k^q
-    let toRc = srcR.rcVertexPos - prePos;
+    let toRc = srcR.rcVertexPos - connectionOrigin;
     let distSq = dot(toRc, toRc);
-    if (distSq < 1e-5) {
+    if (distSq <= 0.0) {
         return result;
     }
     let dist = sqrt(distSq);
@@ -260,28 +295,26 @@ fn shiftPath(
     }
 
     let NdotL = dot(preShadeN, dirToRc);
-    if (NdotL <= 1e-4) {
+    if (NdotL <= 0.0) {
         return result;
     }
 
-    let rcNormal = unpackOctNormal(srcR.packedRcNormal);
+    let rcNormal = srcR.rcNormal;
     let jacobian = computeReconnectionJacobian(
-        prePos,
+        connectionOrigin,
         srcR.rcPreVertexPos,
         srcR.rcVertexPos,
-        rcNormal,
+        srcR.rcGeoNormal,
         jacobianClamp,
         rcType == RC_TYPE_NEE_LIGHT
     );
-    if (jacobian <= 1e-4) {
+    if (jacobian <= 0.0) {
         return result;
     }
 
     // Shadow-ray visibility validation prevents light leaking through walls/occluders
-    if (enableVis) {
-        if (traceAnyHitShadow(offsetRayOrigin(prePos, preGeoN), dirToRc, dist - 2.5e-3)) {
-            return result;
-        }
+    if (traceAnyHitShadow(rayOrigin, dirToRc, dist - 2e-3)) {
+        return result;
     }
 
     // Evaluate BSDF at x_{k-1}^p (albedo-demodulated when k == 2, full BSDF when k > 2)
@@ -292,19 +325,18 @@ fn shiftPath(
     );
 
     // Evaluate outgoing radiance L_o(x_k^q -> x_{k-1}^p) purely in registers
-    var rcOutgoing = unpackRgb9e5(srcR.packedRcIrradiance);
+    var rcOutgoing = srcR.rcIrradiance;
     if (rcType == RC_TYPE_SURFACE) {
-        let rcMat = unpackMaterialSnapshot(srcR.packedRcMat);
-        let rcWi = unpackOctNormal(srcR.packedRcWi);
+        let rcWi = srcR.rcWi;
         let rcWo = -dirToRc;
         let cosRcWi = max(0.0, dot(rcNormal, rcWi));
-        let frRc = evalBsdf(rcNormal, rcWo, rcWi, rcMat.rgb, rcMat.a, max(srcR.rcRoughness, 0.12));
+        let frRc = evalBsdf(rcNormal, rcWo, rcWi, srcR.rcAlbedo, srcR.rcMetallic, srcR.rcRoughness);
         rcOutgoing = frRc * rcOutgoing * cosRcWi;
     }
 
     let shiftedF = sanitizeRadiance(prefixThroughput * frPre * NdotL * rcOutgoing);
     let pHat = luminance(shiftedF);
-    if (pHat <= 1e-6) {
+    if (pHat <= 0.0) {
         return result;
     }
 

@@ -10,7 +10,7 @@ import type { BindGroupProvider } from './GBufferPass';
 
 /**
  * Pass 3 (ReSTIR PT Initial Multi-Bounce Path Candidates):
- * Traces a seeded multi-bounce indirect walk per pixel, locks in the first
+ * Traces one compensated path walk per independently sampled pixel tile, locks in the first
  * reconnectable edge `(x_{k-1} -> x_k)`, and streams bounce sub-paths via WRS
  * directly into `pathReservoirTemporalBuffers[currPingPong]` (7 storage buffers).
  */
@@ -19,24 +19,28 @@ export class RestirPtInitPass implements RenderPassNode {
   private readonly pipeline: GPUComputePipeline;
   private readonly passLayout: GPUBindGroupLayout;
   private readonly bindings: BindGroupProvider;
+  private readonly samplingDivisor: () => number;
   private cachedBindGroups: readonly [GPUBindGroup, GPUBindGroup] | null = null;
   private cachedResourcesRef: ViewportResources | null = null;
 
   private constructor(
     pipeline: GPUComputePipeline,
     passLayout: GPUBindGroupLayout,
-    bindings: BindGroupProvider
+    bindings: BindGroupProvider,
+    samplingDivisor: () => number
   ) {
     this.pipeline = pipeline;
     this.passLayout = passLayout;
     this.bindings = bindings;
+    this.samplingDivisor = samplingDivisor;
   }
 
   public static async create(
     device: GPUDevice,
     cache: PipelineCache,
     layouts: SharedLayouts,
-    bindings: BindGroupProvider
+    bindings: BindGroupProvider,
+    samplingDivisor: () => number
   ): Promise<RestirPtInitPass> {
     const passLayout = device.createBindGroupLayout({
       label: 'Layout-RestirPtInit-Group3',
@@ -66,7 +70,7 @@ export class RestirPtInitPass implements RenderPassNode {
       compute: { module, entryPoint: 'main' },
     });
 
-    return new RestirPtInitPass(pipeline, passLayout, bindings);
+    return new RestirPtInitPass(pipeline, passLayout, bindings, samplingDivisor);
   }
 
   public execute(ctx: FramePassContext): void {
@@ -89,8 +93,11 @@ export class RestirPtInitPass implements RenderPassNode {
     pass.setBindGroup(0, this.bindings.getFrameBindGroup());
     pass.setBindGroup(1, this.bindings.getSceneBindGroup());
     pass.setBindGroup(2, this.bindings.getGBufferBindGroup(ctx.currPingPong));
-    pass.setBindGroup(3, this.cachedBindGroups[ctx.currPingPong]);
-    pass.dispatchWorkgroups(Math.ceil(r.width / 8), Math.ceil(r.height / 8), 1);
+    pass.setBindGroup(3, this.cachedBindGroups[ctx.initialReservoirIndex]);
+    const divisor = this.samplingDivisor();
+    const tileWidth = divisor >= 8 ? 4 : divisor >= 2 ? 2 : 1;
+    const tileHeight = divisor / tileWidth;
+    pass.dispatchWorkgroups(Math.ceil(r.width / (8 * tileWidth)), Math.ceil(r.height / (8 * tileHeight)), 1);
     pass.end();
   }
 

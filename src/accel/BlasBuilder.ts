@@ -3,7 +3,7 @@ import {
   BVH_NODE_WORDS,
   PACKED_VERTEX_FLOATS,
 } from '../renderer/GpuStructs';
-import type { Aabb } from './BvhTypes';
+import { linearizeBvhNodes, type Aabb } from './BvhTypes';
 
 /** Number of histogram bins evaluated per axis during binned SAH split search. */
 const SAH_BIN_COUNT = 16;
@@ -388,7 +388,7 @@ export function buildBlas(
   };
 
   return {
-    nodesBuffer: rawBuffer.slice(0, nodesUsed * BVH_NODE_STRIDE_BYTES),
+    nodesBuffer: linearizeBvhNodes(rawBuffer, nodesUsed),
     nodeCount: nodesUsed,
     reorderedIndices,
     localBounds,
@@ -396,7 +396,7 @@ export function buildBlas(
 }
 
 /**
- * Offsets all interior node child pointers in a local BLAS buffer by `blasRootOffset`
+ * Offsets all interior node escape pointers in a local BLAS buffer by `blasRootOffset`
  * so the BLAS can live at any sub-allocated slice inside the unified Global BvhNodeBuffer
  * without requiring per-node offset additions during WGSL ray traversal.
  *
@@ -417,7 +417,7 @@ export function relocateBlasNodes(
     const base = i * BVH_NODE_WORDS;
     const triCount = u32[base + 7] ?? 0;
     if (triCount === 0) {
-      // Interior node: shift left child index into global BvhNodeBuffer space
+      // Interior node: shift escape index into global BvhNodeBuffer space
       u32[base + 3] = ((u32[base + 3] ?? 0) + blasRootOffset) >>> 0;
     }
   }

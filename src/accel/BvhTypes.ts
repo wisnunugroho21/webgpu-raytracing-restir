@@ -1,3 +1,5 @@
+import { BVH_NODE_WORDS } from '../renderer/GpuStructs';
+
 /**
  * Immutable 3D Axis-Aligned Bounding Box (AABB) used during SAH BLAS
  * construction and per-frame instanced TLAS updates.
@@ -99,4 +101,30 @@ export function transformAabb(local: Aabb, mat4: Float32Array): Aabb {
     maxY: maxY + EPS,
     maxZ: maxZ + EPS,
   };
+}
+
+/**
+ * Linearize the sibling-indexed builder tree in depth-first order.
+ * Interior nodes point at the first node after their entire subtree.
+ * Leaves retain their triangle range (or instance ID) and advance by one.
+ * The root's escape index is the end of the tree, so traversal needs no stack.
+ */
+export function linearizeBvhNodes(buffer: ArrayBuffer, nodeCount: number): ArrayBuffer {
+  const wordsPerNode = BVH_NODE_WORDS;
+  const source = new Uint32Array(buffer);
+  const output = new Uint32Array(nodeCount * wordsPerNode);
+  let next = 0;
+  const visit = (index: number): void => {
+    const src = index * wordsPerNode;
+    const dst = next++ * wordsPerNode;
+    output.set(source.subarray(src, src + wordsPerNode), dst);
+    if (source[src + 7] === 0) {
+      const left = source[src + 3]!;
+      visit(left);
+      visit(left + 1);
+      output[dst + 3] = next;
+    }
+  };
+  visit(0);
+  return output.buffer;
 }

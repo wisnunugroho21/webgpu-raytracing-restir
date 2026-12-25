@@ -144,9 +144,8 @@ describe('Two-Level BVH (SAH BLAS + Instanced TLAS)', () => {
 
     const traceTwoLevel = (ox: number, oy: number, oz: number, dx: number, dy: number, dz: number) => {
       let bestT = 1e30;
-      const tStack = [0];
-      while (tStack.length > 0) {
-        const idx = tStack.pop()!;
+      let idx = 0;
+      while (idx < tlas.nodeCount) {
         const b = idx * BVH_NODE_WORDS;
         const hitDist = intersectAabbCpu(
           ox, oy, oz, dx, dy, dz,
@@ -154,9 +153,8 @@ describe('Two-Level BVH (SAH BLAS + Instanced TLAS)', () => {
           tlasF32[b + 4]!, tlasF32[b + 5]!, tlasF32[b + 6]!,
           bestT
         );
-        if (hitDist >= bestT) continue;
-
         const triCount = tlasU32[b + 7]!;
+        if (hitDist >= bestT) { idx = triCount ? idx + 1 : tlasU32[b + 3]!; continue; }
         if (triCount > 0) {
           const slot = tlasU32[b + 3]!;
           const inv = invTransforms[slot]!;
@@ -166,9 +164,8 @@ describe('Two-Level BVH (SAH BLAS + Instanced TLAS)', () => {
             inv[1]! * dx + inv[5]! * dy + inv[9]! * dz,
             inv[2]! * dx + inv[6]! * dy + inv[10]! * dz,
           ];
-          const bStack = [blasRootOffset];
-          while (bStack.length > 0) {
-            const gIdx = bStack.pop()!;
+          let gIdx = blasRootOffset;
+          while (gIdx < blasRootOffset + blas.nodeCount) {
             const lIdx = gIdx - blasRootOffset;
             const nb = lIdx * BVH_NODE_WORDS;
             const dAabb = intersectAabbCpu(
@@ -177,9 +174,8 @@ describe('Two-Level BVH (SAH BLAS + Instanced TLAS)', () => {
               blasF32[nb + 4]!, blasF32[nb + 5]!, blasF32[nb + 6]!,
               bestT
             );
-            if (dAabb >= bestT) continue;
-
             const tc = blasU32[nb + 7]!;
+            if (dAabb >= bestT) { gIdx = tc ? gIdx + 1 : blasU32[nb + 3]!; continue; }
             if (tc > 0) {
               const firstTri = blasU32[nb + 3]!;
               for (let t = 0; t < tc; t++) {
@@ -195,15 +191,11 @@ describe('Two-Level BVH (SAH BLAS + Instanced TLAS)', () => {
                 );
                 if (th < bestT) bestT = th;
               }
-            } else {
-              const left = blasU32[nb + 3]!;
-              bStack.push(left, left + 1);
             }
+            gIdx++;
           }
-        } else {
-          const left = tlasU32[b + 3]!;
-          tStack.push(left, left + 1);
         }
+        idx++;
       }
       return bestT;
     };

@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
+    "test:gpu": "node scripts/verifyRestirGpu.mjs",
     "test:watch": "vitest",
     "generate:samples": "node scripts/generateSampleGlb.mjs"
   },

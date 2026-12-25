@@ -16,7 +16,7 @@ const ATROUS_STEP_SIZES = [1, 2, 4, 8] as const;
  * Pass 6 (SVGF Spatiotemporal Denoiser):
  * - Sub-pass 6A (`temporal_accum.wgsl`): motion-reprojects demodulated lighting and
  *   accumulates 1st/2nd luminance moments (`mu`, `mu^2`) to estimate per-pixel variance.
- * - Sub-pass 6B (`atrous.wgsl`): runs 4 edge-stopping wavelet iterations (steps 1, 2, 4, 8),
+ * - Sub-pass 6B (`atrous.wgsl`): runs 2 or 4 edge-stopping wavelet iterations (steps 1, 2, 4, 8),
  *   always writing the final denoised result into `atrousPingPong[1]`.
  */
 export class DenoiserPass implements RenderPassNode {
@@ -26,6 +26,7 @@ export class DenoiserPass implements RenderPassNode {
   private readonly temporalLayout: GPUBindGroupLayout;
   private readonly atrousLayout: GPUBindGroupLayout;
   private readonly bindings: BindGroupProvider;
+  private readonly iterations: () => number;
   private readonly stepUniformBuffers: readonly GPUBuffer[];
 
   private cachedResourcesRef: ViewportResources | null = null;
@@ -40,6 +41,7 @@ export class DenoiserPass implements RenderPassNode {
     temporalLayout: GPUBindGroupLayout,
     atrousLayout: GPUBindGroupLayout,
     bindings: BindGroupProvider,
+    iterations: () => number,
     stepUniformBuffers: readonly GPUBuffer[]
   ) {
     this.temporalPipeline = temporalPipeline;
@@ -47,6 +49,7 @@ export class DenoiserPass implements RenderPassNode {
     this.temporalLayout = temporalLayout;
     this.atrousLayout = atrousLayout;
     this.bindings = bindings;
+    this.iterations = iterations;
     this.stepUniformBuffers = stepUniformBuffers;
   }
 
@@ -54,7 +57,8 @@ export class DenoiserPass implements RenderPassNode {
     device: GPUDevice,
     cache: PipelineCache,
     layouts: SharedLayouts,
-    bindings: BindGroupProvider
+    bindings: BindGroupProvider,
+    iterations: () => number
   ): Promise<DenoiserPass> {
     const temporalLayout = device.createBindGroupLayout({
       label: 'Layout-DenoiserTemporal-Group2',
@@ -77,12 +81,12 @@ export class DenoiserPass implements RenderPassNode {
         {
           binding: 3,
           visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: 'write-only', format: 'rgba16float' },
+          storageTexture: { access: 'write-only', format: 'rgba32float' },
         },
         {
           binding: 4,
           visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: 'write-only', format: 'rgba16float' },
+          storageTexture: { access: 'write-only', format: 'rgba32float' },
         },
         {
           binding: 5,
@@ -108,7 +112,7 @@ export class DenoiserPass implements RenderPassNode {
         {
           binding: 2,
           visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: 'write-only', format: 'rgba16float' },
+          storageTexture: { access: 'write-only', format: 'rgba32float' },
         },
         {
           binding: 3,
@@ -155,11 +159,14 @@ export class DenoiserPass implements RenderPassNode {
       temporalLayout,
       atrousLayout,
       bindings,
+      iterations,
       stepUniformBuffers
     );
   }
 
   public execute(ctx: FramePassContext): void {
+    const iterations = this.iterations();
+    if (iterations === 0) { return; }
     const r = ctx.resources;
     if (
       this.cachedResourcesRef !== r ||
@@ -200,7 +207,7 @@ export class DenoiserPass implements RenderPassNode {
     pass.setPipeline(this.atrousPipeline);
     pass.setBindGroup(0, frameGroup);
     pass.setBindGroup(1, gbGroup);
-    for (const group of this.cachedAtrousGroups[ctx.currPingPong]) {
+    for (const group of this.cachedAtrousGroups[ctx.currPingPong].slice(0, iterations)) {
       pass.setBindGroup(2, group);
       pass.dispatchWorkgroups(workgroupsX, workgroupsY, 1);
     }

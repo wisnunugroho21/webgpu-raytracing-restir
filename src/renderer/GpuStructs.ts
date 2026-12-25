@@ -22,8 +22,8 @@ export const MATERIAL_GPU_WORDS = 16;
 export const EMISSIVE_TRI_STRIDE_BYTES = 64; // 4 x vec4
 export const EMISSIVE_TRI_WORDS = 16;
 
-export const PATH_RESERVOIR_STRIDE_BYTES = 64; // 4 x vec4
-export const PATH_RESERVOIR_WORDS = 16;
+export const PATH_RESERVOIR_STRIDE_BYTES = 128; // 8 x vec4
+export const PATH_RESERVOIR_WORDS = 32;
 
 export const FRAME_UNIFORMS_STRIDE_BYTES = 480; // 30 x vec4
 export const FRAME_UNIFORMS_WORDS = 120;
@@ -72,17 +72,21 @@ export const STRUCT_FIELD_OFFSETS = {
   },
   PathReservoir: {
     rcVertexPos: 0,
-    packedRcNormal: 12,
+    initSeed: 12,
     rcPreVertexPos: 16,
-    initSeed: 28,
-    packedPathF: 32,
-    packedRcIrradiance: 36,
-    packedRcWi: 40,
-    packedRcMat: 44,
-    weightSum: 48,
-    targetPdf: 52,
-    rcRoughness: 56,
-    M_and_flags: 60,
+    replayKind: 28,
+    pathF: 32,
+    weightSum: 44,
+    rcIrradiance: 48,
+    targetPdf: 60,
+    rcNormal: 64,
+    rcRoughness: 76,
+    rcGeoNormal: 80,
+    rcMetallic: 92,
+    rcWi: 96,
+    _pad: 108,
+    rcAlbedo: 112,
+    M_and_flags: 124,
     byteSize: PATH_RESERVOIR_STRIDE_BYTES,
   },
   FrameUniforms: {
@@ -112,6 +116,10 @@ export const RESTIR_FLAG_DENOISER = 1 << 3;
 export const RESTIR_FLAG_REFERENCE_MODE = 1 << 4;
 export const RESTIR_FLAG_SUN_LIGHT = 1 << 5;
 export const RESTIR_FLAG_HDRI = 1 << 6;
+
+export const RESTIR_FLAG_HISTORY_VALID = 1 << 7;
+export const RESTIR_FLAG_DENOISE_HISTORY_VALID = 1 << 8;
+export const RESTIR_FLAG_IDENTICAL_PRIMARY_DOMAIN = 1 << 9;
 
 export const RC_TYPE_INVALID = 0;
 export const RC_TYPE_SURFACE = 1;

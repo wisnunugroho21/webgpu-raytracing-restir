@@ -2,7 +2,7 @@
 // Pass 3: ReSTIR PT Initial Multi-Bounce Path Generation (Intra-Walk WRS)
 // Traces a seeded multi-bounce indirect walk, classifies the first reconnectable
 // edge (x_{k-1} -> x_k), and streams each bounce sub-path into a single-branch
-// 64-byte PathReservoir written directly to pathReservoirTemporalBuffers[curr].
+// 128-byte PathReservoir written directly to pathReservoirTemporalBuffers[curr].
 // ============================================================================
 
 #include "./hybrid_shift.wgsl"
@@ -18,418 +18,246 @@
 
 @group(3) @binding(0) var<storage, read_write> outReservoirs : array<PathReservoir>;
 
-struct DeterministicLightHit {
-    pos : vec3<f32>,
-    normal : vec3<f32>,
-    dir : vec3<f32>,
-    dist : f32,
-    radiance : vec3<f32>,
-    pdfSolid : f32,
-    valid : bool,
-};
+// Stream one branch with its density in the mixed path measure.
+fn streamBranch(
+    dst : ptr<function, PathReservoir>, cand : PathReservoir,
+    F : vec3<f32>, pdf : f32, rng : ptr<function, u32>
+) {
+    let targetPdf = luminance(F);
+    if (targetPdf > 0.0 && pdf > 0.0) {
+        updatePathReservoir(dst, cand, targetPdf / pdf, F, targetPdf, cand.rcPreVertexPos, 0u, rng);
+    }
+}
 
-fn sampleDeterministicEmissive(
-    shadePos : vec3<f32>,
-    initSeed : u32,
-    bounce : u32
-) -> DeterministicLightHit {
-    var out : DeterministicLightHit;
-    out.valid = false;
-    out.pos = vec3<f32>(0.0);
-    out.normal = vec3<f32>(0.0, 1.0, 0.0);
-    out.dir = vec3<f32>(0.0, 1.0, 0.0);
-    out.dist = 0.0;
-    out.radiance = vec3<f32>(0.0);
-    out.pdfSolid = 0.0;
+fn replayCandidate(seed : u32, bounce : u32, kind : u32) -> PathReservoir {
+    var cand = emptyPathReservoir();
+    cand.initSeed = seed;
+    cand.replayKind = kind;
+    cand.M_and_flags = packPtFlags(1u, 0u, bounce, RC_TYPE_PURE_REPLAY, 0u);
+    return cand;
+}
 
-    let count = frame.sceneCounts.x;
-    if (count == 0u) {
-        return out;
+fn streamSurfaceBranch(
+    dst : ptr<function, PathReservoir>, connection : PathReservoir,
+    edgeFactor : vec3<f32>, wo : vec3<f32>, wi : vec3<f32>, incoming : vec3<f32>,
+    pathLen : u32, kind : u32, pdf : f32, rng : ptr<function, u32>
+) {
+    var cand = connection;
+    cand.replayKind = kind;
+    cand.rcWi = wi;
+    cand.rcIrradiance = incoming;
+    cand.M_and_flags = packPtFlags(1u, getPtRcBounce(connection), pathLen, RC_TYPE_SURFACE, 0u);
+    let fr = evalBsdf(cand.rcNormal, wo, wi, cand.rcAlbedo, cand.rcMetallic, cand.rcRoughness);
+    let F = sanitizeRadiance(edgeFactor * fr * max(0.0, dot(cand.rcNormal, wi)) * incoming);
+    streamBranch(dst, cand, F, pdf, rng);
+}
+
+fn traceInitial(pixel : vec2<u32>, inverseProbability : f32) {
+    let width = frame.resolution_frame_accum.x;
+    let height = frame.resolution_frame_accum.y;
+    if (pixel.x >= width || pixel.y >= height) { return; }
+
+    let idx = pixel.y * width + pixel.x;
+    let coord = vec2<i32>(pixel);
+    let gbNorm = textureLoad(gbNormalRoughDepth, coord, 0);
+    var res = emptyPathReservoir();
+    if (gbNorm.w <= 0.0) {
+        outReservoirs[idx] = res;
+        return;
     }
 
-    let uCol = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COL);
-    let uCoin = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COIN);
-    let col = min(count - 1u, u32(floor(uCol * f32(count))));
-    var tri = emissiveTris[col];
-    if (uCoin >= tri.radiance_prob.w) {
-        let aliasIdx = min(count - 1u, bitcast<u32>(tri.e2_alias.w));
-        tri = emissiveTris[aliasIdx];
+    let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(f32(width), f32(height));
+    let gbAlbedo = textureLoad(gbAlbedoMetallic, coord, 0);
+    var curr : SurfaceData;
+    curr.position = reconstructWorldPos(uv, textureLoad(gbDepth, coord, 0), frame.invViewProj);
+    curr.shadingNormal = octDecode(gbNorm.xy);
+    curr.geoNormal = curr.shadingNormal;
+    curr.albedo = gbAlbedo.rgb;
+    curr.metallic = gbAlbedo.a;
+    curr.roughness = gbNorm.z;
+    var V = safeNormalize(frame.cameraPos_near.xyz - curr.position);
+
+    let seed = initRng(pixel, frame.resolution_frame_accum.z, 509u);
+    var selectRng = initRng(pixel, frame.resolution_frame_accum.z, 733u);
+    let maxBounces = clamp(frame.sceneCounts.z, 1u, 6u);
+    let minRoughness = frame.ptParams.x;
+    let minDistance = frame.ptParams.y;
+    let demod = getDemodFactor(curr.albedo, curr.metallic);
+
+    var prefix = vec3<f32>(1.0);
+    var connection = emptyPathReservoir();
+    var rcWo = vec3<f32>(0.0);
+    var rcEdgePdf = 1.0;
+    var rcEdgeFactor = vec3<f32>(0.0);
+
+    // The outgoing direction at the fixed reconnection vertex is also a solid-angle
+    // coordinate. Its source BSDF PDF belongs in the contribution weight, not cached F.
+    var suffix = vec3<f32>(1.0);
+    var rcContWi = vec3<f32>(0.0);
+    var rcContPdf = 1.0;
+
+    var walkProbability = 1.0;
+    for (var b = 1u; b <= maxBounces; b += 1u) {
+        // Extra roulette at depth in the sparse real-time budget. Keep the
+        // same integrand and include survival in each branch's proposal density.
+        if (b > 1u && inverseProbability > 1.0) {
+            if (sampleBounceRand(seed, b, RNG_DIM_WALK_BUDGET) >= 0.5) { break; }
+            walkProbability *= 0.5;
+        }
+        let bsdf = sampleBsdf(curr.shadingNormal, V, curr.albedo, curr.metallic, curr.roughness,
+            sampleBounceRand(seed, b, RNG_DIM_BSDF_LOBE),
+            sampleBounceVec2(seed, b, RNG_DIM_BSDF_U1, RNG_DIM_BSDF_U2));
+        if (bsdf.pdf <= 0.0) { break; }
+
+        let origin = offsetRayOrigin(curr.position, curr.geoNormal);
+        let hit = traceClosestHit(origin, bsdf.dir, RAY_T_MAX);
+        let rcBounce = getPtRcBounce(connection);
+        let foundRc = rcBounce != 0u;
+
+        if (foundRc) {
+            if (b == rcBounce) {
+                rcContWi = bsdf.dir;
+                rcContPdf = bsdf.pdf;
+            } else {
+                suffix *= bsdf.weight;
+            }
+        }
+
+        if (!hit.hit) {
+            let sky = evaluateHdriEnv(bsdf.dir);
+            if (foundRc) {
+                streamSurfaceBranch(&res, connection, rcEdgeFactor, rcWo, rcContWi,
+                    suffix * sky, b, REPLAY_SKY, walkProbability * rcEdgePdf * rcContPdf, &selectRng);
+            } else {
+                let F = sanitizeRadiance(prefix * select(bsdf.weight, bsdf.weight / demod, b == 1u) * sky);
+                streamBranch(&res, replayCandidate(seed, b, REPLAY_SKY), F, walkProbability, &selectRng);
+            }
+            break;
+        }
+
+        let surf = evaluateHitSurface(hit, bsdf.dir);
+        let nextV = -bsdf.dir;
+        if (!foundRc) {
+            let connectionDelta = surf.position - origin;
+            let connectionDist = length(connectionDelta);
+            if (isReconnectableEdge(curr.roughness, surf.roughness, connectionDist, minRoughness, minDistance)) {
+                connection.rcVertexPos = surf.position;
+                connection.rcPreVertexPos = origin;
+                connection.initSeed = seed;
+                connection.rcNormal = surf.shadingNormal;
+                connection.rcGeoNormal = surf.geoNormal;
+                connection.rcAlbedo = surf.albedo;
+                connection.rcMetallic = surf.metallic;
+                connection.rcRoughness = surf.roughness;
+                connection.M_and_flags = packPtFlags(1u, b + 1u, 0u, RC_TYPE_SURFACE, 0u);
+                // Evaluate the canonical edge in exactly the same coordinates as a shift.
+                let dir = connectionDelta / connectionDist;
+                rcWo = -dir;
+                rcEdgePdf = bsdf.pdf;
+                let fr = select(
+                    evalBsdf(curr.shadingNormal, V, dir, curr.albedo, curr.metallic, curr.roughness),
+                    evalBsdfDemod(curr.shadingNormal, V, dir, curr.albedo, curr.metallic, curr.roughness),
+                    b == 1u
+                );
+                rcEdgeFactor = prefix * fr * max(0.0, dot(curr.shadingNormal, dir));
+            } else {
+                prefix *= select(bsdf.weight, bsdf.weight / demod, b == 1u);
+            }
+        }
+
+        let neeOrigin = offsetRayOrigin(surf.position, surf.geoNormal);
+        let light = sampleDeterministicEmissive(surf.position, seed, b);
+        // Stream emissive and sun NEE as distinct strategies.
+        for (var kind = REPLAY_EMISSIVE; kind <= REPLAY_SUN; kind += 1u) {
+            var dir : vec3<f32>;
+            var incoming : vec3<f32>;
+            var dist : f32;
+            var pdf = 1.0;
+            if (kind == REPLAY_EMISSIVE) {
+                if (!light.valid) { continue; }
+                dir = light.dir;
+                incoming = light.radiance;
+                dist = light.dist - 2e-3;
+                pdf = light.pdfSolid;
+            } else {
+                if ((frame.restirConfig.x & RESTIR_FLAG_SUN_LIGHT) == 0u) { continue; }
+                dir = deterministicSunDirection(seed, b);
+                incoming = frame.sunColor_exposure.rgb * frame.sunDir_intensity.w;
+                dist = RAY_T_MAX;
+            }
+            let cosL = dot(surf.shadingNormal, dir);
+            if (cosL <= 0.0 || traceAnyHitShadow(neeOrigin, dir, dist)) { continue; }
+            let localF = evalBsdf(surf.shadingNormal, nextV, dir, surf.albedo, surf.metallic, surf.roughness) * cosL * incoming;
+            let k = getPtRcBounce(connection);
+            if (k == b + 1u) {
+                // NEE at the fixed vertex uses its original PSS light sample.
+                streamSurfaceBranch(&res, connection, rcEdgeFactor, rcWo, dir,
+                    incoming / pdf, b + 1u, kind, walkProbability * rcEdgePdf, &selectRng);
+            } else if (k != 0u) {
+                streamSurfaceBranch(&res, connection, rcEdgeFactor, rcWo, rcContWi,
+                    suffix * localF / pdf, b + 1u, kind, walkProbability * rcEdgePdf * rcContPdf, &selectRng);
+            } else if (kind == REPLAY_EMISSIVE &&
+                       isReconnectableEdge(surf.roughness, 1.0, light.dist, minRoughness, minDistance)) {
+                var cand = emptyPathReservoir();
+                cand.rcVertexPos = light.pos;
+                cand.rcPreVertexPos = surf.position;
+                cand.rcNormal = light.normal;
+                cand.rcGeoNormal = light.normal;
+                cand.rcRoughness = 1.0;
+                cand.replayKind = REPLAY_EMISSIVE;
+                cand.rcIrradiance = light.radiance;
+                cand.initSeed = seed;
+                cand.M_and_flags = packPtFlags(1u, b + 2u, b + 1u, RC_TYPE_NEE_LIGHT, 0u);
+                streamBranch(&res, cand, prefix * localF, walkProbability * pdf, &selectRng);
+            } else {
+                streamBranch(&res, replayCandidate(seed, b, kind), prefix * localF / pdf, walkProbability, &selectRng);
+            }
+        }
+
+        // Roulette only in the invariant suffix. Its survival probability is
+        // independent of the prefix and incoming direction at the connection.
+        if (foundRc && b > rcBounce) {
+            let pSurvive = clamp(max(suffix.r, max(suffix.g, suffix.b)), 0.1, 0.95);
+            if (sampleBounceRand(seed, b, RNG_DIM_RR) >= pSurvive) { break; }
+            suffix /= pSurvive;
+        }
+
+        curr = surf;
+        V = nextV;
     }
 
-    let uTri = sampleBounceVec2(initSeed, bounce, RNG_DIM_NEE_TRI_U, RNG_DIM_NEE_TRI_V);
-    let su = sqrt(clamp(uTri.x, 0.0, 1.0));
-    let b0 = 1.0 - su;
-    let b1 = uTri.y * su;
-    let lightPos = tri.v0_area.xyz + tri.e1_pmf.xyz * b0 + tri.e2_alias.xyz * b1;
-
-    let toLight = lightPos - shadePos;
-    let distSq = dot(toLight, toLight);
-    if (distSq < 1e-6) {
-        return out;
-    }
-    let dist = sqrt(distSq);
-    let dir = toLight / dist;
-    let lightN = safeNormalize(cross(tri.e1_pmf.xyz, tri.e2_alias.xyz));
-    let cosLight = abs(dot(lightN, -dir));
-    if (cosLight < 1e-4) {
-        return out;
-    }
-
-    let area = max(tri.v0_area.w, 1e-6);
-    let pmf = max(tri.e1_pmf.w, 1e-7);
-    let pdfSolid = ((pmf / area) * distSq) / cosLight;
-    if (pdfSolid <= 1e-6) {
-        return out;
-    }
-
-    out.pos = lightPos;
-    out.normal = lightN;
-    out.dir = dir;
-    out.dist = dist;
-    out.radiance = tri.radiance_prob.xyz;
-    out.pdfSolid = pdfSolid;
-    out.valid = true;
-    return out;
+    setPtMAge(&res, 1u, 0u);
+    finalizeGrisWeight(&res);
+    // The Bernoulli/tile selection probability is part of the initial proposal.
+    // Null reservoirs at unsampled pixels retain the same confidence as sampled ones.
+    res.weightSum *= inverseProbability;
+    outReservoirs[idx] = res;
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-    let width = frame.resolution_frame_accum.x;
-    let height = frame.resolution_frame_accum.y;
-    if (gid.x >= width || gid.y >= height) {
+    let divisor = initialSamplingDivisor();
+    if (divisor == 1u) {
+        traceInitial(gid.xy, 1.0);
         return;
     }
+    let tileWidth = select(2u, 4u, divisor >= 8u);
+    let tileHeight = divisor / tileWidth;
+    let start = gid.xy * vec2<u32>(tileWidth, tileHeight);
+    let size = frame.resolution_frame_accum.xy;
+    if (any(start >= size)) { return; }
 
-    let pixelIdx = gid.y * width + gid.x;
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let gbNorm = textureLoad(gbNormalRoughDepth, coord, 0);
-
-    var res = emptyPathReservoir();
-    if (gbNorm.w <= 0.0) {
-        outReservoirs[pixelIdx] = res;
-        return;
+    // Independent per-tile random choice, before inspecting any path or radiance.
+    let chosen = initRng(gid.xy, frame.resolution_frame_accum.z, 1907u) & (divisor - 1u);
+    for (var lane = 0u; lane < divisor; lane += 1u) {
+        let pixel = start + vec2<u32>(lane % tileWidth, lane / tileWidth);
+        if (any(pixel >= size) || lane == chosen) { continue; }
+        let idx = pixel.y * size.x + pixel.x;
+        let hit = textureLoad(gbNormalRoughDepth, vec2<i32>(pixel), 0).w > 0.0;
+        outReservoirs[idx].M_and_flags = select(0u, 1u, hit);
+        outReservoirs[idx].weightSum = 0.0;
+        outReservoirs[idx].targetPdf = 0.0;
     }
-
-    let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(f32(width), f32(height));
-    let ndcDepth = textureLoad(gbDepth, coord, 0);
-    let visPos = reconstructWorldPos(uv, ndcDepth, frame.invViewProj);
-    let visNorm = octDecode(gbNorm.xy);
-    let visRough = gbNorm.z;
-    let gbAlbedo = textureLoad(gbAlbedoMetallic, coord, 0);
-    let visAlbedo = gbAlbedo.rgb;
-    let visMetal = gbAlbedo.a;
-    let visV = safeNormalize(frame.cameraPos_near.xyz - visPos);
-
-    let initSeed = initRng(gid.xy, frame.resolution_frame_accum.z, 509u);
-    var selectRng = initRng(gid.xy, frame.resolution_frame_accum.z, 733u);
-
-    let maxBounces = clamp(frame.sceneCounts.z, 1u, 6u);
-    let minRoughness = frame.ptParams.x;
-    let minDistance = frame.ptParams.y;
-    let demod1 = getDemodFactor(visAlbedo, visMetal);
-
-    // Current random-walk vertex state (starts at primary surface x_1)
-    var currPos = visPos;
-    var currGeoN = visNorm;
-    var currShadeN = visNorm;
-    var currV = visV;
-    var currAlbedo = visAlbedo;
-    var currMetal = visMetal;
-    var currRough = visRough;
-
-    var prefixThroughput = vec3<f32>(1.0);
-    var foundRc = false;
-
-    // Locked-in reconnection vertex x_k state once first rough edge is crossed
-    var rcBounce : u32 = 0u;
-    var rcPos = vec3<f32>(0.0);
-    var rcNormal = vec3<f32>(0.0, 1.0, 0.0);
-    var rcPrePos = vec3<f32>(0.0);
-    var rcMat : u32 = 0u;
-    var rcRough : f32 = 1.0;
-    var rcWo = vec3<f32>(0.0, 1.0, 0.0);
-    var rcEdgePdf : f32 = 1.0;
-    var rcEdgeFactor = vec3<f32>(0.0); // prefixThroughput * fr(x_{k-1}) * cos(x_{k-1})
-
-    // Continuation state downstream of x_k (b > k)
-    var rcContWi = vec3<f32>(0.0, 1.0, 0.0);
-    var suffixAfterK = vec3<f32>(1.0); // (1 / pdf_k) * prod_{j > k} bsdf_j.weight
-
-    for (var b : u32 = 1u; b <= maxBounces; b = b + 1u) {
-        let uLobe = sampleBounceRand(initSeed, b, RNG_DIM_BSDF_LOBE);
-        let uDir = sampleBounceVec2(initSeed, b, RNG_DIM_BSDF_U1, RNG_DIM_BSDF_U2);
-        let bsdf = sampleBsdf(currShadeN, currV, currAlbedo, currMetal, currRough, uLobe, uDir);
-        if (bsdf.pdf <= 1e-6) {
-            break;
-        }
-
-        let rayOrig = offsetRayOrigin(currPos, currGeoN);
-        let hit = traceClosestHit(rayOrig, bsdf.dir, RAY_T_MAX);
-
-        // --- Case 1: Ray escapes to HDRI environment dome ---
-        if (!hit.hit) {
-            let skyRad = evaluateHdriEnv(bsdf.dir);
-            if (luminance(skyRad) > 1e-6) {
-                if (!foundRc) {
-                    // Pure Random Replay sky escape (rcRoughness = -1.0 marks sky escape)
-                    let stepW = select(bsdf.weight, bsdf.weight / demod1, b == 1u);
-                    let pathF = sanitizeRadiance(prefixThroughput * stepW * skyRad);
-                    let pHat = luminance(pathF);
-                    if (pHat > 1e-6) {
-                        var cand = emptyPathReservoir();
-                        cand.initSeed = initSeed;
-                        cand.rcRoughness = -1.0;
-                        cand.M_and_flags = packPtFlags(1u, 0u, b, RC_TYPE_PURE_REPLAY, 0u);
-                        updatePathReservoir(&res, cand, pHat, pathF, pHat, currPos, 0u, &selectRng);
-                    }
-                } else {
-                    // Reconnected at x_k earlier; sky radiance flows back into x_k along rcContWi
-                    var L_in : vec3<f32>;
-                    var wi : vec3<f32>;
-                    if (b == rcBounce) {
-                        wi = bsdf.dir;
-                        L_in = sanitizeRadiance(skyRad / bsdf.pdf);
-                    } else {
-                        wi = rcContWi;
-                        L_in = sanitizeRadiance(suffixAfterK * bsdf.weight * skyRad);
-                    }
-                    let rcMatUnpacked = unpackMaterialSnapshot(rcMat);
-                    let frRc = evalBsdf(rcNormal, rcWo, wi, rcMatUnpacked.rgb, rcMatUnpacked.a, max(rcRough, 0.12));
-                    let cosRc = max(0.0, dot(rcNormal, wi));
-                    let pathF = sanitizeRadiance(rcEdgeFactor * frRc * L_in * cosRc);
-                    let pHat = luminance(pathF);
-                    if (pHat > 1e-6) {
-                        var cand = emptyPathReservoir();
-                        cand.rcVertexPos = rcPos;
-                        cand.packedRcNormal = packOctNormal(rcNormal);
-                        cand.rcPreVertexPos = rcPrePos;
-                        cand.initSeed = initSeed;
-                        cand.packedRcIrradiance = packRgb9e5(L_in);
-                        cand.packedRcWi = packOctNormal(wi);
-                        cand.packedRcMat = rcMat;
-                        cand.rcRoughness = rcRough;
-                        cand.M_and_flags = packPtFlags(1u, rcBounce, b, RC_TYPE_SURFACE, 0u);
-                        updatePathReservoir(&res, cand, pHat / rcEdgePdf, pathF, pHat, rcPrePos, 0u, &selectRng);
-                    }
-                }
-            }
-            break;
-        }
-
-        // --- Case 2: Ray hits surface vertex x_{b+1} ---
-        let surf = evaluateHitSurface(hit, bsdf.dir);
-        let regRough = max(surf.roughness, 0.12);
-        let nextV = -bsdf.dir;
-
-        // Check if this edge (currPos -> surf.position) is the FIRST reconnectable surface edge
-        if (!foundRc && isReconnectableEdge(currRough, surf.roughness, hit.t, minRoughness, minDistance)) {
-            foundRc = true;
-            rcBounce = b + 1u;
-            rcPos = surf.position;
-            rcNormal = surf.shadingNormal;
-            rcPrePos = currPos;
-            rcMat = packMaterialSnapshot(surf.albedo, surf.metallic);
-            rcRough = surf.roughness;
-            rcWo = nextV;
-            rcEdgePdf = bsdf.pdf;
-
-            let NdotL = max(0.0, dot(currShadeN, bsdf.dir));
-            let frPre = select(
-                evalBsdf(currShadeN, currV, bsdf.dir, currAlbedo, currMetal, currRough),
-                evalBsdfDemod(currShadeN, currV, bsdf.dir, currAlbedo, currMetal, currRough),
-                b == 1u
-            );
-            rcEdgeFactor = sanitizeRadiance(prefixThroughput * frPre * NdotL);
-        } else if (!foundRc) {
-            let stepW = select(bsdf.weight, bsdf.weight / demod1, b == 1u);
-            prefixThroughput = sanitizeRadiance(prefixThroughput * stepW);
-        } else {
-            // Downstream of x_k: record continuation direction at x_k (when b == rcBounce)
-            // and accumulate suffix throughput for bounces b > rcBounce
-            if (b == rcBounce) {
-                rcContWi = bsdf.dir;
-                suffixAfterK = vec3<f32>(1.0 / bsdf.pdf);
-            } else {
-                suffixAfterK = sanitizeRadiance(suffixAfterK * bsdf.weight);
-            }
-        }
-
-        // --- Evaluate NEE at hit vertex `surf` (x_{b+1}) and stream into PathReservoir ---
-        let neeOrig = offsetRayOrigin(surf.position, surf.geoNormal);
-        let emLight = sampleDeterministicEmissive(surf.position, initSeed, b);
-        var emUnoccluded = false;
-        if (emLight.valid) {
-            let NdotL = dot(surf.shadingNormal, emLight.dir);
-            if (NdotL > 1e-4 && !traceAnyHitShadow(neeOrig, emLight.dir, emLight.dist - 2e-3)) {
-                emUnoccluded = true;
-            }
-        }
-
-        if (emUnoccluded) {
-            if (!foundRc) {
-                if (isReconnectableEdge(surf.roughness, 1.0, emLight.dist, minRoughness, minDistance)) {
-                    // Glossy prefix followed by rough surface connecting to NEE light -> RC_TYPE_NEE_LIGHT
-                    let NdotL = max(0.0, dot(surf.shadingNormal, emLight.dir));
-                    let frSurf = evalBsdf(surf.shadingNormal, nextV, emLight.dir, surf.albedo, surf.metallic, regRough);
-                    let pathF = sanitizeRadiance(prefixThroughput * frSurf * NdotL * emLight.radiance);
-                    let pHat = luminance(pathF);
-                    if (pHat > 1e-6) {
-                        var cand = emptyPathReservoir();
-                        cand.rcVertexPos = emLight.pos;
-                        cand.packedRcNormal = packOctNormal(emLight.normal);
-                        cand.rcPreVertexPos = surf.position;
-                        cand.initSeed = initSeed;
-                        cand.packedRcIrradiance = packRgb9e5(emLight.radiance);
-                        cand.rcRoughness = 1.0;
-                        cand.M_and_flags = packPtFlags(1u, b + 2u, b + 1u, RC_TYPE_NEE_LIGHT, 0u);
-                        updatePathReservoir(&res, cand, pHat / emLight.pdfSolid, pathF, pHat, surf.position, 0u, &selectRng);
-                    }
-                } else {
-                    // Pure glossy chain NEE (replayed deterministically via initSeed)
-                    let NdotL = max(0.0, dot(surf.shadingNormal, emLight.dir));
-                    let frSurf = evalBsdf(surf.shadingNormal, nextV, emLight.dir, surf.albedo, surf.metallic, regRough);
-                    let pathF = sanitizeRadiance(prefixThroughput * (frSurf * emLight.radiance * NdotL) / emLight.pdfSolid);
-                    let pHat = luminance(pathF);
-                    if (pHat > 1e-6) {
-                        var cand = emptyPathReservoir();
-                        cand.initSeed = initSeed;
-                        cand.rcRoughness = 0.0;
-                        cand.M_and_flags = packPtFlags(1u, 0u, b, RC_TYPE_PURE_REPLAY, 0u);
-                        updatePathReservoir(&res, cand, pHat, pathF, pHat, surf.position, 0u, &selectRng);
-                    }
-                }
-            } else {
-                // Already reconnected at x_k (RC_TYPE_SURFACE)
-                let rcMatUnpacked = unpackMaterialSnapshot(rcMat);
-                if (b + 1u == rcBounce) {
-                    // Direct NEE at the reconnection vertex x_k itself
-                    let L_in = sanitizeRadiance(emLight.radiance / emLight.pdfSolid);
-                    let frRc = evalBsdf(rcNormal, rcWo, emLight.dir, rcMatUnpacked.rgb, rcMatUnpacked.a, max(rcRough, 0.12));
-                    let cosRc = max(0.0, dot(rcNormal, emLight.dir));
-                    let pathF = sanitizeRadiance(rcEdgeFactor * frRc * L_in * cosRc);
-                    let pHat = luminance(pathF);
-                    if (pHat > 1e-6) {
-                        var cand = emptyPathReservoir();
-                        cand.rcVertexPos = rcPos;
-                        cand.packedRcNormal = packOctNormal(rcNormal);
-                        cand.rcPreVertexPos = rcPrePos;
-                        cand.initSeed = initSeed;
-                        cand.packedRcIrradiance = packRgb9e5(L_in);
-                        cand.packedRcWi = packOctNormal(emLight.dir);
-                        cand.packedRcMat = rcMat;
-                        cand.rcRoughness = rcRough;
-                        cand.M_and_flags = packPtFlags(1u, rcBounce, b + 1u, RC_TYPE_SURFACE, 0u);
-                        updatePathReservoir(&res, cand, pHat / rcEdgePdf, pathF, pHat, rcPrePos, 0u, &selectRng);
-                    }
-                } else {
-                    // Downstream bounce NEE flowing back into x_k along rcContWi
-                    let NdotL = max(0.0, dot(surf.shadingNormal, emLight.dir));
-                    let frSurf = evalBsdf(surf.shadingNormal, nextV, emLight.dir, surf.albedo, surf.metallic, regRough);
-                    let L_hit = (frSurf * emLight.radiance * NdotL) / emLight.pdfSolid;
-                    let L_in = sanitizeRadiance(suffixAfterK * L_hit);
-                    let frRc = evalBsdf(rcNormal, rcWo, rcContWi, rcMatUnpacked.rgb, rcMatUnpacked.a, max(rcRough, 0.12));
-                    let cosRc = max(0.0, dot(rcNormal, rcContWi));
-                    let pathF = sanitizeRadiance(rcEdgeFactor * frRc * L_in * cosRc);
-                    let pHat = luminance(pathF);
-                    if (pHat > 1e-6) {
-                        var cand = emptyPathReservoir();
-                        cand.rcVertexPos = rcPos;
-                        cand.packedRcNormal = packOctNormal(rcNormal);
-                        cand.rcPreVertexPos = rcPrePos;
-                        cand.initSeed = initSeed;
-                        cand.packedRcIrradiance = packRgb9e5(L_in);
-                        cand.packedRcWi = packOctNormal(rcContWi);
-                        cand.packedRcMat = rcMat;
-                        cand.rcRoughness = rcRough;
-                        cand.M_and_flags = packPtFlags(1u, rcBounce, b + 1u, RC_TYPE_SURFACE, 0u);
-                        updatePathReservoir(&res, cand, pHat / rcEdgePdf, pathF, pHat, rcPrePos, 0u, &selectRng);
-                    }
-                }
-            }
-        }
-
-        // Optional Directional Sun NEE at hit vertex `surf`
-        if ((frame.restirConfig.x & RESTIR_FLAG_SUN_LIGHT) != 0u && frame.sunDir_intensity.w > 1e-4) {
-            let sunBaseDir = safeNormalize(frame.sunDir_intensity.xyz);
-            let sunBasis = buildOrthonormalBasis(sunBaseDir);
-            let uSun = sampleBounceVec2(initSeed, b, RNG_DIM_SUN_U1, RNG_DIM_SUN_U2);
-            let disk = vogelDiskSample(0u, 1u, uSun.x * TWO_PI) * 0.018 * sqrt(uSun.y);
-            let sunDir = safeNormalize(sunBasis * vec3<f32>(disk.x, disk.y, 1.0));
-            let sunNdotL = dot(surf.shadingNormal, sunDir);
-            if (sunNdotL > 1e-4 && !traceAnyHitShadow(neeOrig, sunDir, RAY_T_MAX)) {
-                let sunRad = frame.sunColor_exposure.rgb * frame.sunDir_intensity.w;
-                if (!foundRc) {
-                    let frSurf = evalBsdf(surf.shadingNormal, nextV, sunDir, surf.albedo, surf.metallic, regRough);
-                    let pathF = sanitizeRadiance(prefixThroughput * frSurf * sunNdotL * sunRad);
-                    let pHat = luminance(pathF);
-                    if (pHat > 1e-6) {
-                        var cand = emptyPathReservoir();
-                        if (surf.roughness >= minRoughness) {
-                            cand.rcVertexPos = surf.position + sunDir * 1e5;
-                            cand.packedRcNormal = packOctNormal(-sunDir);
-                            cand.rcPreVertexPos = surf.position;
-                            cand.initSeed = initSeed;
-                            cand.packedRcIrradiance = packRgb9e5(sunRad);
-                            cand.rcRoughness = 1.0;
-                            cand.M_and_flags = packPtFlags(1u, b + 2u, b + 1u, RC_TYPE_NEE_LIGHT, 0u);
-                        } else {
-                            cand.initSeed = initSeed;
-                            cand.rcRoughness = 0.0;
-                            cand.M_and_flags = packPtFlags(1u, 0u, b, RC_TYPE_PURE_REPLAY, 0u);
-                        }
-                        updatePathReservoir(&res, cand, pHat, pathF, pHat, surf.position, 0u, &selectRng);
-                    }
-                } else {
-                    let rcMatUnpacked = unpackMaterialSnapshot(rcMat);
-                    let wi = select(rcContWi, sunDir, b + 1u == rcBounce);
-                    let frSurf = evalBsdf(surf.shadingNormal, nextV, sunDir, surf.albedo, surf.metallic, regRough);
-                    let L_in = select(
-                        sanitizeRadiance(suffixAfterK * frSurf * sunNdotL * sunRad),
-                        sunRad,
-                        b + 1u == rcBounce
-                    );
-                    let frRc = evalBsdf(rcNormal, rcWo, wi, rcMatUnpacked.rgb, rcMatUnpacked.a, max(rcRough, 0.12));
-                    let cosRc = max(0.0, dot(rcNormal, wi));
-                    let pathF = sanitizeRadiance(rcEdgeFactor * frRc * L_in * cosRc);
-                    let pHat = luminance(pathF);
-                    if (pHat > 1e-6) {
-                        var cand = emptyPathReservoir();
-                        cand.rcVertexPos = rcPos;
-                        cand.packedRcNormal = packOctNormal(rcNormal);
-                        cand.rcPreVertexPos = rcPrePos;
-                        cand.initSeed = initSeed;
-                        cand.packedRcIrradiance = packRgb9e5(L_in);
-                        cand.packedRcWi = packOctNormal(wi);
-                        cand.packedRcMat = rcMat;
-                        cand.rcRoughness = rcRough;
-                        cand.M_and_flags = packPtFlags(1u, rcBounce, b + 1u, RC_TYPE_SURFACE, 0u);
-                        updatePathReservoir(&res, cand, pHat / rcEdgePdf, pathF, pHat, rcPrePos, 0u, &selectRng);
-                    }
-                }
-            }
-        }
-
-        // Russian Roulette ONLY downstream of x_k so prefix Random Replay stays 100% deterministic
-        if (foundRc && b > rcBounce) {
-            let maxT = max(suffixAfterK.r, max(suffixAfterK.g, suffixAfterK.b));
-            let pSurvive = clamp(maxT, 0.1, 0.95);
-            if (sampleBounceRand(initSeed, b, RNG_DIM_RR) > pSurvive) {
-                break;
-            }
-            suffixAfterK = suffixAfterK / pSurvive;
-        }
-
-        currPos = surf.position;
-        currGeoN = surf.geoNormal;
-        currShadeN = surf.shadingNormal;
-        currV = nextV;
-        currAlbedo = surf.albedo;
-        currMetal = surf.metallic;
-        currRough = surf.roughness;
-    }
-
-    // Finalize into unbiased contribution weight W with canonical confidence M = 1
-    setPtMAge(&res, 1u, 0u);
-    finalizeGrisWeight(&res);
-    outReservoirs[pixelIdx] = res;
+    let selected = start + vec2<u32>(chosen % tileWidth, chosen / tileWidth);
+    traceInitial(selected, f32(divisor));
 }

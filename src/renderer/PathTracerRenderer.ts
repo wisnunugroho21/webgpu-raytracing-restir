@@ -30,8 +30,12 @@ import {
   DEBUG_VIEW_MODE_INDEX,
   FRAME_UNIFORMS_STRIDE_BYTES,
   FRAME_UNIFORMS_WORDS,
+  PATH_RESERVOIR_STRIDE_BYTES,
   RESTIR_FLAG_DENOISER,
   RESTIR_FLAG_HDRI,
+  RESTIR_FLAG_HISTORY_VALID,
+  RESTIR_FLAG_IDENTICAL_PRIMARY_DOMAIN,
+  RESTIR_FLAG_DENOISE_HISTORY_VALID,
   RESTIR_FLAG_REFERENCE_MODE,
   RESTIR_FLAG_SPATIAL,
   RESTIR_FLAG_SUN_LIGHT,
@@ -61,6 +65,10 @@ import { TonemapPass } from './passes/TonemapPass';
  * Immutable user-facing rendering configuration mirrored from the Pinia UI store.
  */
 export interface RendererSettings {
+  readonly pathSamplingDivisor: 1 | 2 | 4 | 8 | 16;
+  readonly reuseSamplingDivisor: 1 | 2 | 4 | 8;
+  readonly enableSubpixelJitter: boolean;
+  readonly denoiserIterations: 2 | 4;
   readonly enableTemporalReuse: boolean;
   readonly enableSpatialReuse: boolean;
   readonly spatialPassCount: 1 | 2;
@@ -89,10 +97,14 @@ export interface RendererSettings {
 }
 
 export const DEFAULT_RENDERER_SETTINGS: RendererSettings = {
+  pathSamplingDivisor: 8,
+  reuseSamplingDivisor: 4,
+  enableSubpixelJitter: false,
+  denoiserIterations: 2,
   enableTemporalReuse: true,
   enableSpatialReuse: true,
   spatialPassCount: 1,
-  spatialTaps: 3,
+  spatialTaps: 1,
   spatialRadiusPx: 26,
   enableVisibilityCheck: true,
   maxTemporalM: 20,
@@ -174,8 +186,12 @@ export class PathTracerRenderer
   private settings: RendererSettings = DEFAULT_RENDERER_SETTINGS;
   private rafId: number | null = null;
   private running = false;
+  private inFlightFrames = 0;
   private frameIndex = 0;
   private accumFrameCount = 0;
+  private reservoirHistoryValid = false;
+  private identicalPrimaryDomain = false;
+  private denoiseHistoryValid = false;
   private animatedOrbInstanceId: string | null = null;
 
   private lastFrameTimestamp = 0;
@@ -294,11 +310,11 @@ export class PathTracerRenderer
       tonemapPass,
     ] = await Promise.all([
       GBufferPass.create(device, cache, layouts, scene, provider),
-      DirectLightPass.create(device, cache, layouts, provider),
-      RestirPtInitPass.create(device, cache, layouts, provider),
-      RestirPtTemporalPass.create(device, cache, layouts, provider),
+      DirectLightPass.create(device, cache, layouts, provider, () => rendererRef!.settings.referenceMode || rendererRef!.settings.debugMode === "splitReference"),
+      RestirPtInitPass.create(device, cache, layouts, provider, () => rendererRef!.settings.pathSamplingDivisor),
+      RestirPtTemporalPass.create(device, cache, layouts, provider, () => rendererRef!.identicalPrimaryDomain),
       RestirPtSpatialPass.create(device, cache, layouts, provider, spatialCfgProvider),
-      DenoiserPass.create(device, cache, layouts, provider),
+      DenoiserPass.create(device, cache, layouts, provider, () => rendererRef!.settings.enableDenoiser ? rendererRef!.settings.denoiserIterations : 0),
       TonemapPass.create(device, cache, layouts, gpu.presentationFormat, provider),
     ]);
 
@@ -383,17 +399,41 @@ export class PathTracerRenderer
    * accumulation whenever lighting, bounce count, or view mode parameters change.
    */
   public updateSettings(next: RendererSettings): void {
-    const needsAccumReset =
+    const needsTransportReset =
       next.enableSunLight !== this.settings.enableSunLight ||
       next.sunAzimuthDeg !== this.settings.sunAzimuthDeg ||
       next.sunElevationDeg !== this.settings.sunElevationDeg ||
       next.sunIntensity !== this.settings.sunIntensity ||
       next.enableHdri !== this.settings.enableHdri ||
       next.hdriIntensity !== this.settings.hdriIntensity ||
-      next.maxBounces !== this.settings.maxBounces ||
+      next.maxBounces !== this.settings.maxBounces;
+    const needsReuseReset = needsTransportReset ||
+      next.reuseSamplingDivisor !== this.settings.reuseSamplingDivisor ||
+      next.pathSamplingDivisor !== this.settings.pathSamplingDivisor ||
+      next.enableSubpixelJitter !== this.settings.enableSubpixelJitter ||
+      next.minReconnectRoughness !== this.settings.minReconnectRoughness ||
+      next.minReconnectDist !== this.settings.minReconnectDist ||
+      next.maxReplayBounces !== this.settings.maxReplayBounces ||
+      next.jacobianClamp !== this.settings.jacobianClamp ||
+      next.enableVisibilityCheck !== this.settings.enableVisibilityCheck ||
+      next.enableTemporalReuse !== this.settings.enableTemporalReuse ||
+      next.maxTemporalM !== this.settings.maxTemporalM;
+    const needsAccumReset = needsTransportReset ||
+      next.enableSubpixelJitter !== this.settings.enableSubpixelJitter ||
+      next.enableDenoiser !== this.settings.enableDenoiser ||
       next.referenceMode !== this.settings.referenceMode ||
       next.debugMode !== this.settings.debugMode;
 
+    if (needsReuseReset) this.reservoirHistoryValid = false;
+    if (needsReuseReset || next.enableDenoiser !== this.settings.enableDenoiser ||
+        next.denoiserIterations !== this.settings.denoiserIterations ||
+        next.debugMode !== this.settings.debugMode || next.referenceMode !== this.settings.referenceMode ||
+        next.enableSpatialReuse !== this.settings.enableSpatialReuse ||
+        next.spatialTaps !== this.settings.spatialTaps ||
+        next.spatialPassCount !== this.settings.spatialPassCount ||
+        next.spatialRadiusPx !== this.settings.spatialRadiusPx) {
+      this.denoiseHistoryValid = false;
+    }
     this.settings = next;
     if (needsAccumReset) {
       this.accumFrameCount = 0;
@@ -406,8 +446,14 @@ export class PathTracerRenderer
    */
   public resize(cssWidth: number, cssHeight: number): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const width = Math.max(64, Math.floor(cssWidth * dpr));
-    const height = Math.max(64, Math.floor(cssHeight * dpr));
+    const requestedWidth = Math.max(64, Math.floor(cssWidth * dpr));
+    const requestedHeight = Math.max(64, Math.floor(cssHeight * dpr));
+    const limits = this.gpu.device.limits;
+    const maxPixels = Math.floor(Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) / PATH_RESERVOIR_STRIDE_BYTES);
+    const scale = Math.min(1, Math.sqrt(maxPixels / (requestedWidth * requestedHeight)),
+      limits.maxTextureDimension2D / requestedWidth, limits.maxTextureDimension2D / requestedHeight);
+    const width = Math.max(1, Math.floor(requestedWidth * scale));
+    const height = Math.max(1, Math.floor(requestedHeight * scale));
 
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
@@ -420,6 +466,8 @@ export class PathTracerRenderer
       this.gbufferResourcesRef = null;
       this.accumFrameCount = 0;
       this.frameIndex = 0;
+      this.reservoirHistoryValid = false;
+      this.denoiseHistoryValid = false;
     }
   }
 
@@ -433,7 +481,14 @@ export class PathTracerRenderer
       if (!this.running) {
         return;
       }
-      this.renderFrame(now);
+      // Prevent slow profiles or transient GPU stalls from building a long submission queue.
+      if (this.inFlightFrames < 2) {
+        this.renderFrame(now);
+        this.inFlightFrames += 1;
+        void this.gpu.device.queue.onSubmittedWorkDone().catch(() => {}).finally(() => {
+          this.inFlightFrames -= 1;
+        });
+      }
       this.rafId = requestAnimationFrame(tick);
     };
     this.rafId = requestAnimationFrame(tick);
@@ -509,6 +564,8 @@ export class PathTracerRenderer
       const buf = await hdrFile.arrayBuffer();
       this.scene.lights.loadRadianceHdr(buf);
       this.accumFrameCount = 0;
+      this.reservoirHistoryValid = false;
+      this.denoiseHistoryValid = false;
     }
 
     const modelFiles = files.filter((f) => !f.name.toLowerCase().endsWith('.hdr'));
@@ -631,13 +688,21 @@ export class PathTracerRenderer
     }
 
     const sceneChanged = this.scene.syncFrameToGpu();
+    if (sceneChanged) {
+      this.reservoirHistoryValid = false;
+      this.denoiseHistoryValid = false;
+    }
     const camSnap = this.camera.buildFrameSnapshot(
       resources.width,
       resources.height,
       this.frameIndex,
-      this.settings.enableDenoiser && !this.settings.referenceMode
+      this.settings.enableSubpixelJitter && this.settings.enableDenoiser && !this.settings.referenceMode
     );
 
+    if (!camSnap.hasPreviousProjection) {
+      this.reservoirHistoryValid = false;
+      this.denoiseHistoryValid = false;
+    }
     if (sceneChanged || camSnap.movedThisFrame) {
       this.accumFrameCount = 1;
     } else {
@@ -647,10 +712,12 @@ export class PathTracerRenderer
     this.writeFrameUniforms(camSnap, resources.width, resources.height);
 
     const swapchainView = this.gpu.context.getCurrentTexture().createView();
-    this.frameGraph.executeFrame(swapchainView, this.frameIndex);
+    this.frameGraph.executeFrame(swapchainView, this.frameIndex, this.identicalPrimaryDomain && this.settings.enableTemporalReuse);
 
     this.scene.commitPreviousTransforms();
     this.frameIndex += 1;
+    this.reservoirHistoryValid = true;
+    this.denoiseHistoryValid = this.settings.enableDenoiser;
 
     // Throttled telemetry push (~5 Hz) so Vue DOM reactivity never competes with 60+ FPS
     if (now - this.lastTelemetryPush >= 180) {
@@ -719,6 +786,12 @@ export class PathTracerRenderer
     if (this.settings.enableSunLight) flags |= RESTIR_FLAG_SUN_LIGHT;
     if (this.settings.enableHdri) flags |= RESTIR_FLAG_HDRI;
 
+    if (this.frameIndex !== 0 && this.reservoirHistoryValid) flags |= RESTIR_FLAG_HISTORY_VALID;
+    if (this.frameIndex !== 0 && this.denoiseHistoryValid) flags |= RESTIR_FLAG_DENOISE_HISTORY_VALID;
+    this.identicalPrimaryDomain = (flags & RESTIR_FLAG_HISTORY_VALID) !== 0 &&
+      cam.viewProj.every((v, i) => v === cam.prevViewProj[i]) &&
+      cam.position.every((v, i) => v === cam.prevPosition[i]);
+    if (this.identicalPrimaryDomain) flags |= RESTIR_FLAG_IDENTICAL_PRIMARY_DOMAIN;
     u32[76] = flags >>> 0;
     u32[77] = this.settings.maxTemporalM >>> 0;
     u32[78] = this.settings.spatialTaps >>> 0;
@@ -757,7 +830,7 @@ export class PathTracerRenderer
     f32[116] = this.settings.minReconnectRoughness;
     f32[117] = this.settings.minReconnectDist;
     f32[118] = this.settings.maxReplayBounces;
-    f32[119] = 0;
+    f32[119] = this.settings.pathSamplingDivisor + 32 * this.settings.reuseSamplingDivisor;
 
     this.gpu.device.queue.writeBuffer(this.frameUniformBuffer, 0, this.frameStaging);
   }

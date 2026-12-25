@@ -125,7 +125,7 @@ export class GBufferPass implements RenderPassNode {
         },
       ],
       depthStencilAttachment: {
-        view: r.depthView,
+        view: r.depthViews[ctx.currPingPong],
         depthClearValue: 1.0,
         depthLoadOp: 'clear',
         depthStoreOp: 'store',

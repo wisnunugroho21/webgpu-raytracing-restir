@@ -20,14 +20,15 @@ fn fresnelSchlick(cosTheta : f32, F0 : vec3<f32>) -> vec3<f32> {
 // Trowbridge-Reitz (GGX) microfacet normal distribution function D(h).
 fn ggxD(NdotH : f32, alpha : f32) -> f32 {
     let a2 = alpha * alpha;
-    let denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    return a2 / max(PI * denom * denom, 1e-7);
+    let h2 = min(NdotH * NdotH, 1.0);
+    let denom = (1.0 - h2) + h2 * a2;
+    return a2 / (PI * denom * denom);
 }
 
 fn smithG1(NdotX : f32, alpha : f32) -> f32 {
     let a2 = alpha * alpha;
     let denom = NdotX + sqrt(a2 + (1.0 - a2) * NdotX * NdotX);
-    return (2.0 * NdotX) / max(denom, 1e-7);
+    return (2.0 * NdotX) / denom;
 }
 
 // Smith height-correlated masking-shadowing function G2(v, l) for GGX microfacets.
@@ -35,7 +36,7 @@ fn smithG2(NdotV : f32, NdotL : f32, alpha : f32) -> f32 {
     let a2 = alpha * alpha;
     let lambdaV = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
     let lambdaL = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
-    return (2.0 * NdotL * NdotV) / max(lambdaV + lambdaL, 1e-7);
+    return (2.0 * NdotL * NdotV) / (lambdaV + lambdaL);
 }
 
 // Chooses specular vs. diffuse BSDF lobe sampling probability based on Fresnel reflectance
@@ -64,7 +65,7 @@ fn evalBsdf(
 ) -> vec3<f32> {
     let NdotL = dot(N, L);
     let NdotV = dot(N, V);
-    if (NdotL <= 1e-5 || NdotV <= 1e-5) {
+    if (NdotL <= 0.0 || NdotV <= 0.0) {
         return vec3<f32>(0.0);
     }
 
@@ -78,7 +79,7 @@ fn evalBsdf(
     let D = ggxD(NdotH, alpha);
     let G = smithG2(NdotV, NdotL, alpha);
 
-    let spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-6);
+    let spec = (D * G * F) / (4.0 * NdotV * NdotL);
     let kD = (vec3<f32>(1.0) - F) * (1.0 - metallic);
     let diff = kD * albedo * INV_PI;
     return diff + spec;
@@ -111,7 +112,7 @@ fn pdfBsdf(
 ) -> f32 {
     let NdotL = dot(N, L);
     let NdotV = dot(N, V);
-    if (NdotL <= 1e-5 || NdotV <= 1e-5) {
+    if (NdotL <= 0.0 || NdotV <= 0.0) {
         return 0.0;
     }
 
@@ -121,7 +122,7 @@ fn pdfBsdf(
     let NdotH = max(dot(N, H), 0.0);
 
     let pdfDiff = NdotL * INV_PI;
-    let pdfSpec = (ggxD(NdotH, alpha) * smithG1(NdotV, alpha)) / max(4.0 * NdotV, 1e-6);
+    let pdfSpec = (ggxD(NdotH, alpha) * smithG1(NdotV, alpha)) / (4.0 * NdotV);
     return (1.0 - pSpec) * pdfDiff + pSpec * pdfSpec;
 }
 
@@ -132,7 +133,7 @@ fn sampleGgxVndf(Ve : vec3<f32>, alpha : f32, u : vec2<f32>) -> vec3<f32> {
     let T1 = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-Vh.y, Vh.x, 0.0) * inverseSqrt(lensq), lensq > 1e-10);
     let T2 = cross(Vh, T1);
 
-    let r = sqrt(clamp(u.x, 0.0, 0.999999));
+    let r = sqrt(clamp(u.x, 0.0, 1.0));
     let phi = TWO_PI * u.y;
     var t1 = r * cos(phi);
     var t2 = r * sin(phi);
@@ -170,7 +171,7 @@ fn sampleBsdf(
     result.isSpecular = false;
 
     let NdotV = dot(N, V);
-    if (NdotV <= 1e-5) {
+    if (NdotV <= 0.0) {
         return result;
     }
 
@@ -192,12 +193,12 @@ fn sampleBsdf(
     }
 
     let NdotL = dot(N, L);
-    if (NdotL <= 1e-5) {
+    if (NdotL <= 0.0) {
         return result;
     }
 
     let pdf = pdfBsdf(N, V, L, albedo, metallic, roughness);
-    if (pdf <= 1e-6) {
+    if (pdf <= 0.0) {
         return result;
     }
 
