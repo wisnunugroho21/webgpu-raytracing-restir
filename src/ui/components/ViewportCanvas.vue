@@ -162,7 +162,7 @@ onBeforeUnmount(() => {
         :value="store.settings.splitScreenX"
         @input="handleSplitInput"
       />
-      <span class="split-label">Live ReSTIR GI</span>
+      <span class="split-label">Live ReSTIR PT</span>
     </div>
 
     <div class="viewport-hints">

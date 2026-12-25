@@ -15,7 +15,7 @@ import type {
   SceneModelSummary,
 } from '../../scene/SceneManager';
 
-const GPU_PREF_STORAGE_KEY = 'restir-gi:gpu-preference';
+const GPU_PREF_STORAGE_KEY = 'restir-pt:gpu-preference';
 
 function loadStoredGpuPreference(): GpuAdapterPreference {
   try {
@@ -64,7 +64,7 @@ export const useRendererStore = defineStore('renderer', () => {
   const isReady = ref(false);
   const isLoadingAssets = ref(false);
   const isSwitchingGpu = ref(false);
-  const statusMessage = ref('Initializing WebGPU ReSTIR GI engine...');
+  const statusMessage = ref('Initializing WebGPU ReSTIR PT engine...');
   const errorMessage = ref<string | null>(null);
 
   const selectedGpuPreference = ref<GpuAdapterPreference>(loadStoredGpuPreference());

@@ -4,18 +4,18 @@ import type {
   ViewportResources,
 } from '../../core/FrameGraph';
 import type { PipelineCache } from '../../core/PipelineCache';
-import giTemporalWgsl from '../../shaders/restir/gi_temporal.wgsl';
+import ptTemporalWgsl from '../../shaders/restir/pt_temporal.wgsl';
 import type { SharedLayouts } from '../SharedBindGroups';
 import type { BindGroupProvider } from './GBufferPass';
 
 /**
- * Pass 4 (ReSTIR GI Temporal Resampling): reprojects each pixel via G-Buffer motion
- * vectors into the previous frame's ping-pong temporal reservoir buffer, validates
- * geometric similarity (`PrevGBuffer`), clamps history `M <= maxTemporalM`, and
- * merges with the current frame's initial candidate via WRS.
+ * Pass 4 (ReSTIR PT Temporal Hybrid Shift Reuse — In-Place 2-Buffer Merge):
+ * Binds `@group(1)` (6 storage buffers) + `prevTemporal` (read) + `currTemporal`
+ * (read_write) = exactly 8 storage buffers, executing forward & inverse Hybrid
+ * Shifts with Generalized Balance MIS against previous-frame G-Buffer history.
  */
-export class RestirGiTemporalPass implements RenderPassNode {
-  public readonly name = '4. ReSTIR GI Temporal';
+export class RestirPtTemporalPass implements RenderPassNode {
+  public readonly name = '4. ReSTIR PT Temporal';
   private readonly pipeline: GPUComputePipeline;
   private readonly passLayout: GPUBindGroupLayout;
   private readonly bindings: BindGroupProvider;
@@ -37,9 +37,9 @@ export class RestirGiTemporalPass implements RenderPassNode {
     cache: PipelineCache,
     layouts: SharedLayouts,
     bindings: BindGroupProvider
-  ): Promise<RestirGiTemporalPass> {
+  ): Promise<RestirPtTemporalPass> {
     const passLayout = device.createBindGroupLayout({
-      label: 'Layout-RestirGiTemporal-Group2',
+      label: 'Layout-RestirPtTemporal-Group3',
       entries: [
         {
           binding: 0,
@@ -49,29 +49,29 @@ export class RestirGiTemporalPass implements RenderPassNode {
         {
           binding: 1,
           visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: 'read-only-storage' },
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.COMPUTE,
           buffer: { type: 'storage' },
         },
       ],
     });
 
-    const module = cache.getOrCreateShaderModule('RestirGiTemporalPass', giTemporalWgsl);
+    const module = cache.getOrCreateShaderModule('RestirPtTemporalPass', ptTemporalWgsl);
     const pipelineLayout = device.createPipelineLayout({
-      label: 'Layout-RestirGiTemporalPass',
-      bindGroupLayouts: [layouts.frameLayout, layouts.gbufferLayout, passLayout],
+      label: 'Layout-RestirPtTemporalPass',
+      bindGroupLayouts: [
+        layouts.frameLayout,
+        layouts.sceneLayout,
+        layouts.gbufferLayout,
+        passLayout,
+      ],
     });
 
-    const pipeline = await cache.getOrCreateComputePipeline('RestirGiTemporalPass', {
-      label: 'Pipeline-RestirGiTemporalPass',
+    const pipeline = await cache.getOrCreateComputePipeline('RestirPtTemporalPass', {
+      label: 'Pipeline-RestirPtTemporalPass',
       layout: pipelineLayout,
       compute: { module, entryPoint: 'main' },
     });
 
-    return new RestirGiTemporalPass(pipeline, passLayout, bindings);
+    return new RestirPtTemporalPass(pipeline, passLayout, bindings);
   }
 
   public execute(ctx: FramePassContext): void {
@@ -92,8 +92,9 @@ export class RestirGiTemporalPass implements RenderPassNode {
     });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.bindings.getFrameBindGroup());
-    pass.setBindGroup(1, this.bindings.getGBufferBindGroup(ctx.currPingPong));
-    pass.setBindGroup(2, this.cachedBindGroups[ctx.currPingPong]);
+    pass.setBindGroup(1, this.bindings.getSceneBindGroup());
+    pass.setBindGroup(2, this.bindings.getGBufferBindGroup(ctx.currPingPong));
+    pass.setBindGroup(3, this.cachedBindGroups[ctx.currPingPong]);
     pass.dispatchWorkgroups(Math.ceil(r.width / 8), Math.ceil(r.height / 8), 1);
     pass.end();
   }
@@ -105,12 +106,11 @@ export class RestirGiTemporalPass implements RenderPassNode {
   ): GPUBindGroup {
     const prevIdx = ((currIdx + 1) % 2) as 0 | 1;
     return device.createBindGroup({
-      label: `BindGroup-RestirGiTemporal-${currIdx}`,
+      label: `BindGroup-RestirPtTemporal-${currIdx}`,
       layout: this.passLayout,
       entries: [
-        { binding: 0, resource: { buffer: r.reservoirInitBuffer } },
-        { binding: 1, resource: { buffer: r.reservoirTemporalBuffers[prevIdx] } },
-        { binding: 2, resource: { buffer: r.reservoirTemporalBuffers[currIdx] } },
+        { binding: 0, resource: { buffer: r.pathReservoirTemporalBuffers[prevIdx] } },
+        { binding: 1, resource: { buffer: r.pathReservoirTemporalBuffers[currIdx] } },
       ],
     });
   }

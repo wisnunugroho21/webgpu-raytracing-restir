@@ -199,7 +199,7 @@ function buildUvSphere(
 /**
  * Generates a physically accurate Cornell Box room (2.4 x 2.2 x 2.4 m)
  * with red/green diffuse walls and a warm overhead emissive area panel
- * to showcase ReSTIR GI color bleeding and real-time shadow validation.
+ * to showcase ReSTIR PT color bleeding and real-time shadow validation.
  */
 export function createCornellRoomModel(): LoadedModelPackage {
   const materials: ParsedMaterialData[] = [
@@ -401,7 +401,7 @@ export function createCeramicSphereModel(): LoadedModelPackage {
   };
 }
 
-/** Generates a movable cyan emissive orb to test dynamic ReSTIR GI temporal/spatial tracking. */
+/** Generates a movable cyan emissive orb to test dynamic ReSTIR PT temporal/spatial tracking. */
 export function createEmissiveOrbModel(): LoadedModelPackage {
   return {
     id: 'builtin_emissive_orb',

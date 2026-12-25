@@ -20,7 +20,9 @@ export interface CameraSnapshot {
   readonly invViewProj: Float32Array;
   readonly unjitteredViewProj: Float32Array;
   readonly prevViewProj: Float32Array;
+  readonly invPrevViewProj: Float32Array;
   readonly position: Float32Array;
+  readonly prevPosition: Float32Array;
   readonly forward: Float32Array;
   readonly near: number;
   readonly far: number;
@@ -60,6 +62,7 @@ export class Camera {
 
   private aspect = 16 / 9;
   private prevUnjitteredViewProj = mat4.identity() as Float32Array;
+  private prevCameraPosition = vec3.create(0, 1.0, 4.4) as Float32Array;
   private hasPrevMatrix = false;
   private dirty = true;
 
@@ -214,9 +217,14 @@ export class Camera {
     const prevViewProj = this.hasPrevMatrix
       ? (mat4.clone(this.prevUnjitteredViewProj) as Float32Array)
       : (mat4.clone(unjitteredViewProj) as Float32Array);
+    const invPrevViewProj = mat4.inverse(prevViewProj) as Float32Array;
+    const prevPosition = this.hasPrevMatrix
+      ? new Float32Array(this.prevCameraPosition)
+      : new Float32Array(position);
 
     const movedThisFrame = this.dirty;
     this.prevUnjitteredViewProj = mat4.clone(unjitteredViewProj) as Float32Array;
+    this.prevCameraPosition = new Float32Array(position);
     this.hasPrevMatrix = true;
     this.dirty = false;
 
@@ -225,7 +233,9 @@ export class Camera {
       invViewProj,
       unjitteredViewProj,
       prevViewProj,
+      invPrevViewProj,
       position,
+      prevPosition,
       forward,
       near: this.near,
       far: this.far,

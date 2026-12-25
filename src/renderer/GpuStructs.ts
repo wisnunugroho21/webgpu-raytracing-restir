@@ -22,11 +22,11 @@ export const MATERIAL_GPU_WORDS = 16;
 export const EMISSIVE_TRI_STRIDE_BYTES = 64; // 4 x vec4
 export const EMISSIVE_TRI_WORDS = 16;
 
-export const GI_RESERVOIR_STRIDE_BYTES = 48; // 3 x vec4
-export const GI_RESERVOIR_WORDS = 12;
+export const PATH_RESERVOIR_STRIDE_BYTES = 64; // 4 x vec4
+export const PATH_RESERVOIR_WORDS = 16;
 
-export const FRAME_UNIFORMS_STRIDE_BYTES = 384; // 24 x vec4
-export const FRAME_UNIFORMS_WORDS = 96;
+export const FRAME_UNIFORMS_STRIDE_BYTES = 480; // 30 x vec4
+export const FRAME_UNIFORMS_WORDS = 120;
 
 export const STRUCT_FIELD_OFFSETS = {
   PackedVertex: {
@@ -70,16 +70,20 @@ export const STRUCT_FIELD_OFFSETS = {
     radiance_prob: 48,
     byteSize: EMISSIVE_TRI_STRIDE_BYTES,
   },
-  GiReservoir: {
-    samplePos: 0,
-    packedSampleNorm: 12,
-    visiblePos: 16,
-    packedVisNorm: 28,
-    packedRadiance: 32,
-    weightSum: 36,
-    targetPdf: 40,
-    M_and_age: 44,
-    byteSize: GI_RESERVOIR_STRIDE_BYTES,
+  PathReservoir: {
+    rcVertexPos: 0,
+    packedRcNormal: 12,
+    rcPreVertexPos: 16,
+    initSeed: 28,
+    packedPathF: 32,
+    packedRcIrradiance: 36,
+    packedRcWi: 40,
+    packedRcMat: 44,
+    weightSum: 48,
+    targetPdf: 52,
+    rcRoughness: 56,
+    M_and_flags: 60,
+    byteSize: PATH_RESERVOIR_STRIDE_BYTES,
   },
   FrameUniforms: {
     viewProj: 0,
@@ -94,6 +98,9 @@ export const STRUCT_FIELD_OFFSETS = {
     sunColor_exposure: 336,
     sceneCounts: 352,
     tuningParams: 368,
+    invPrevViewProj: 384,
+    prevCameraPos_pad: 448,
+    ptParams: 464,
     byteSize: FRAME_UNIFORMS_STRIDE_BYTES,
   },
 } as const;
@@ -105,14 +112,18 @@ export const RESTIR_FLAG_DENOISER = 1 << 3;
 export const RESTIR_FLAG_REFERENCE_MODE = 1 << 4;
 export const RESTIR_FLAG_SUN_LIGHT = 1 << 5;
 export const RESTIR_FLAG_HDRI = 1 << 6;
-export const RESTIR_FLAG_MULTI_BOUNCE = 1 << 7;
+
+export const RC_TYPE_INVALID = 0;
+export const RC_TYPE_SURFACE = 1;
+export const RC_TYPE_NEE_LIGHT = 2;
+export const RC_TYPE_PURE_REPLAY = 3;
 
 export const MATERIAL_FLAG_DOUBLE_SIDED = 1 << 0;
 export const MATERIAL_FLAG_ALPHA_MASK = 1 << 1;
 
 export type DebugViewMode =
   | 'final'
-  | 'giOnly'
+  | 'indirectOnly'
   | 'directOnly'
   | 'albedo'
   | 'normal'
@@ -123,7 +134,7 @@ export type DebugViewMode =
 
 export const DEBUG_VIEW_MODE_INDEX: Record<DebugViewMode, number> = {
   final: 0,
-  giOnly: 1,
+  indirectOnly: 1,
   directOnly: 2,
   albedo: 3,
   normal: 4,
@@ -227,6 +238,72 @@ export function unpackRgb9e5(packed: number): readonly [number, number, number] 
   const mb = (packed >>> 18) & 0x1ff;
   const scale = Math.pow(2, expShared - 15 - 9);
   return [mr * scale, mg * scale, mb * scale];
+}
+
+export interface PathReservoirFlags {
+  readonly M: number;
+  readonly rcBounce: number;
+  readonly pathLen: number;
+  readonly rcType: number;
+  readonly age: number;
+}
+
+/**
+ * Packs ReSTIR PT reservoir metadata into a single 32-bit word:
+ * `[0..11]: M (0..4095) | [12..15]: rcBounce k (0..15) | [16..19]: pathLen L (0..15) |
+ *  [20..21]: rcType (0..3) | [22..31]: frame age (0..1023)`.
+ */
+export function packPathFlags(flags: PathReservoirFlags): number {
+  const m = Math.max(0, Math.min(4095, Math.floor(flags.M))) & 0xfff;
+  const k = Math.max(0, Math.min(15, Math.floor(flags.rcBounce))) & 0xf;
+  const l = Math.max(0, Math.min(15, Math.floor(flags.pathLen))) & 0xf;
+  const t = Math.max(0, Math.min(3, Math.floor(flags.rcType))) & 0x3;
+  const a = Math.max(0, Math.min(1023, Math.floor(flags.age))) & 0x3ff;
+  return ((a << 22) | (t << 20) | (l << 16) | (k << 12) | m) >>> 0;
+}
+
+/**
+ * Unpacks the 32-bit `PathReservoir.M_and_flags` bitfield.
+ */
+export function unpackPathFlags(word: number): PathReservoirFlags {
+  return {
+    M: word & 0xfff,
+    rcBounce: (word >>> 12) & 0xf,
+    pathLen: (word >>> 16) & 0xf,
+    rcType: (word >>> 20) & 0x3,
+    age: (word >>> 22) & 0x3ff,
+  };
+}
+
+/**
+ * Packs linear albedo RGB + metallic into 32-bit `unorm8x4` (`packedRcMat`) so
+ * `shiftPath()` can re-evaluate the PBR BSDF at `x_k` purely in registers.
+ */
+export function packMaterialSnapshot(
+  r: number,
+  g: number,
+  b: number,
+  metallic: number
+): number {
+  const rb = Math.round(Math.max(0, Math.min(1, r)) * 255) & 0xff;
+  const gb = Math.round(Math.max(0, Math.min(1, g)) * 255) & 0xff;
+  const bb = Math.round(Math.max(0, Math.min(1, b)) * 255) & 0xff;
+  const mb = Math.round(Math.max(0, Math.min(1, metallic)) * 255) & 0xff;
+  return ((mb << 24) | (bb << 16) | (gb << 8) | rb) >>> 0;
+}
+
+/**
+ * Unpacks a 32-bit `packedRcMat` word back to `[r, g, b, metallic]`.
+ */
+export function unpackMaterialSnapshot(
+  packed: number
+): readonly [number, number, number, number] {
+  return [
+    (packed & 0xff) / 255,
+    ((packed >>> 8) & 0xff) / 255,
+    ((packed >>> 16) & 0xff) / 255,
+    ((packed >>> 24) & 0xff) / 255,
+  ];
 }
 
 export interface MaterialGpuInput {

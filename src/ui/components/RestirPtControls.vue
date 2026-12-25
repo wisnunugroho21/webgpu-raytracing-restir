@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /**
- * Real-time controls for ReSTIR GI pipeline stages (Temporal/Spatial reuse,
- * spatial pass count, taps, radius, Jacobian clamp, visibility rays, multi-bounce),
- * SVGF denoiser, Reference Path Tracer toggle, lighting, and AgX/ACES tone mapping.
+ * Real-time controls for the pure ReSTIR PT pipeline (Temporal/Spatial Hybrid
+ * Shift reuse, path bounce depth, reconnection roughness & distance thresholds,
+ * spatial taps/passes/radius, Jacobian clamp, visibility rays), SVGF denoiser,
+ * Reference Path Tracer toggle, lighting, and AgX/ACES tone mapping.
  */
 import { useRendererStore } from '../stores/useRendererStore';
 
@@ -13,7 +14,6 @@ function toggle(
     | 'enableTemporalReuse'
     | 'enableSpatialReuse'
     | 'enableVisibilityCheck'
-    | 'enableMultiBounce'
     | 'enableDenoiser'
     | 'referenceMode'
     | 'enableSunLight'
@@ -30,6 +30,8 @@ function setNumber(
     | 'spatialRadiusPx'
     | 'jacobianClamp'
     | 'maxBounces'
+    | 'minReconnectRoughness'
+    | 'minReconnectDist'
     | 'sunAzimuthDeg'
     | 'sunElevationDeg'
     | 'sunIntensity'
@@ -45,7 +47,7 @@ function setNumber(
 <template>
   <section class="panel-section">
     <div class="section-header-row">
-      <h3 class="section-title">ReSTIR GI Pipeline</h3>
+      <h3 class="section-title">ReSTIR PT Pipeline</h3>
       <button class="tiny-btn" @click="store.resetSettings()">Reset</button>
     </div>
 
@@ -56,7 +58,7 @@ function setNumber(
           :checked="store.settings.enableTemporalReuse"
           @change="toggle('enableTemporalReuse')"
         />
-        <span>Temporal Reuse</span>
+        <span>Temporal Hybrid Shift</span>
       </label>
 
       <label class="toggle-row">
@@ -65,7 +67,7 @@ function setNumber(
           :checked="store.settings.enableSpatialReuse"
           @change="toggle('enableSpatialReuse')"
         />
-        <span>Spatial Reuse</span>
+        <span>Spatial Hybrid Shift</span>
       </label>
 
       <label class="toggle-row">
@@ -74,16 +76,7 @@ function setNumber(
           :checked="store.settings.enableVisibilityCheck"
           @change="toggle('enableVisibilityCheck')"
         />
-        <span>Spatial Visibility Ray</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.enableMultiBounce"
-          @change="toggle('enableMultiBounce')"
-        />
-        <span>2nd-Bounce GI</span>
+        <span>Reconnection Visibility Ray</span>
       </label>
 
       <label class="toggle-row">
@@ -139,6 +132,51 @@ function setNumber(
 
       <div class="slider-row">
         <div class="slider-label">
+          <span>Max Path Bounces</span>
+          <span>{{ store.settings.maxBounces }}</span>
+        </div>
+        <input
+          type="range"
+          min="1"
+          max="6"
+          step="1"
+          :value="store.settings.maxBounces"
+          @input="setNumber('maxBounces', $event)"
+        />
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-label">
+          <span>Reconnect Roughness (&alpha;<sub>min</sub>)</span>
+          <span>{{ store.settings.minReconnectRoughness.toFixed(2) }}</span>
+        </div>
+        <input
+          type="range"
+          min="0.05"
+          max="0.50"
+          step="0.01"
+          :value="store.settings.minReconnectRoughness"
+          @input="setNumber('minReconnectRoughness', $event)"
+        />
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-label">
+          <span>Min Reconnect Dist (m)</span>
+          <span>{{ store.settings.minReconnectDist.toFixed(2) }}</span>
+        </div>
+        <input
+          type="range"
+          min="0.01"
+          max="0.30"
+          step="0.01"
+          :value="store.settings.minReconnectDist"
+          @input="setNumber('minReconnectDist', $event)"
+        />
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-label">
           <span>Temporal M-Cap</span>
           <span>{{ store.settings.maxTemporalM }}</span>
         </div>
@@ -160,7 +198,7 @@ function setNumber(
         <input
           type="range"
           min="1"
-          max="8"
+          max="6"
           step="1"
           :value="store.settings.spatialTaps"
           @input="setNumber('spatialTaps', $event)"

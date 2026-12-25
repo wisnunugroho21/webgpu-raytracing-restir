@@ -1,13 +1,13 @@
 <script setup lang="ts">
 /**
  * Root layout shell pairing the interactive full-bleed WebGPU `ViewportCanvas`
- * with a collapsible tabbed inspector sidebar (`ReSTIR GI`, `Scene`, `Profiler`).
+ * with a collapsible tabbed inspector sidebar (`ReSTIR PT`, `Scene`, `Profiler`).
  */
 import { ref } from 'vue';
 import DebugModeSelector from './components/DebugModeSelector.vue';
 import GpuSelector from './components/GpuSelector.vue';
 import ProfilerPanel from './components/ProfilerPanel.vue';
-import RestirControls from './components/RestirControls.vue';
+import RestirPtControls from './components/RestirPtControls.vue';
 import SceneOutliner from './components/SceneOutliner.vue';
 import ViewportCanvas from './components/ViewportCanvas.vue';
 import { useWebGpuRenderer } from './composables/useWebGpuRenderer';
@@ -50,11 +50,11 @@ function handleCanvasReady(canvas: HTMLCanvasElement): void {
       />
 
       <div class="top-left-badge">
-        <div class="brand-title">WebGPU ReSTIR GI</div>
+        <div class="brand-title">WebGPU ReSTIR PT</div>
         <div class="brand-sub">
           {{ store.telemetry.fps }} FPS &middot;
           {{ store.telemetry.stats.totalTriangles.toLocaleString() }} tris &middot;
-          {{ store.settings.referenceMode ? 'Reference PT' : '1 spp ReSTIR GI' }}
+          {{ store.settings.referenceMode ? 'Reference PT' : '1 spp ReSTIR PT' }}
         </div>
         <div v-if="store.activeGpu" class="brand-gpu">
           GPU: {{ store.activeGpu.label }}
@@ -76,7 +76,7 @@ function handleCanvasReady(canvas: HTMLCanvasElement): void {
           :class="{ active: activeTab === 'restir' }"
           @click="activeTab = 'restir'"
         >
-          ReSTIR GI
+          ReSTIR PT
         </button>
         <button
           class="tab-btn"
@@ -102,7 +102,7 @@ function handleCanvasReady(canvas: HTMLCanvasElement): void {
 
         <DebugModeSelector />
 
-        <RestirControls v-if="activeTab === 'restir'" />
+        <RestirPtControls v-if="activeTab === 'restir'" />
 
         <SceneOutliner
           v-else-if="activeTab === 'scene'"

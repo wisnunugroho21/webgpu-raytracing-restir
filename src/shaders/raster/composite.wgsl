@@ -15,10 +15,11 @@
 @group(1) @binding(3) var gbEmissive : texture_2d<f32>;
 @group(1) @binding(4) var gbDepth : texture_depth_2d;
 @group(1) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
+@group(1) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
 @group(2) @binding(0) var directLightTex : texture_2d<f32>;
-@group(2) @binding(1) var denoisedGiTex : texture_2d<f32>;
-@group(2) @binding(2) var rawGiTex : texture_2d<f32>;
+@group(2) @binding(1) var denoisedIndirectTex : texture_2d<f32>;
+@group(2) @binding(2) var rawIndirectTex : texture_2d<f32>;
 @group(2) @binding(3) var referenceAccumTex : texture_2d<f32>;
 
 struct FullscreenOut {
@@ -119,8 +120,8 @@ fn fs_main(in : FullscreenOut) -> @location(0) vec4<f32> {
     let direct = textureLoad(directLightTex, coord, 0).rgb;
     let denoiserOn = (flags & RESTIR_FLAG_DENOISER) != 0u;
     let remodFactor = max(mix(gbAlbedo.rgb, vec3<f32>(1.0), gbAlbedo.a), vec3<f32>(0.05));
-    let rawIndirect = select(vec3<f32>(0.0), textureLoad(rawGiTex, coord, 0).rgb * remodFactor, isHit);
-    let denoisedTotal = select(direct, textureLoad(denoisedGiTex, coord, 0).rgb * remodFactor, isHit);
+    let rawIndirect = select(vec3<f32>(0.0), textureLoad(rawIndirectTex, coord, 0).rgb * remodFactor, isHit);
+    let denoisedTotal = select(direct, textureLoad(denoisedIndirectTex, coord, 0).rgb * remodFactor, isHit);
     let restirCombined = select(direct + rawIndirect + gbEmissive.rgb, denoisedTotal + gbEmissive.rgb, denoiserOn);
 
     var hdrColor : vec3<f32>;
@@ -128,7 +129,7 @@ fn fs_main(in : FullscreenOut) -> @location(0) vec4<f32> {
     if ((flags & RESTIR_FLAG_REFERENCE_MODE) != 0u && debugMode != 8u) {
         hdrColor = textureLoad(referenceAccumTex, coord, 0).rgb;
     } else if (debugMode == 1u) {
-        hdrColor = select(rawIndirect, select(vec3<f32>(0.0), textureLoad(denoisedGiTex, coord, 0).rgb * remodFactor, isHit), denoiserOn);
+        hdrColor = select(rawIndirect, select(vec3<f32>(0.0), textureLoad(denoisedIndirectTex, coord, 0).rgb * remodFactor, isHit), denoiserOn);
     } else if (debugMode == 2u) {
         hdrColor = direct + gbEmissive.rgb;
     } else if (debugMode == 8u) {

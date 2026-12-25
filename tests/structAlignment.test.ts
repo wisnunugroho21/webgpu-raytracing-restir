@@ -5,10 +5,10 @@ import {
   BVH_NODE_STRIDE_BYTES,
   EMISSIVE_TRI_STRIDE_BYTES,
   FRAME_UNIFORMS_STRIDE_BYTES,
-  GI_RESERVOIR_STRIDE_BYTES,
   INSTANCE_DESC_STRIDE_BYTES,
   MATERIAL_GPU_STRIDE_BYTES,
   PACKED_VERTEX_STRIDE_BYTES,
+  PATH_RESERVOIR_STRIDE_BYTES,
   STRUCT_FIELD_OFFSETS,
   packTextureHandle,
   writeInstanceDescriptor,
@@ -23,7 +23,7 @@ describe('GPU Struct Byte Alignment & WGSL Bundling', () => {
       INSTANCE_DESC_STRIDE_BYTES,
       MATERIAL_GPU_STRIDE_BYTES,
       EMISSIVE_TRI_STRIDE_BYTES,
-      GI_RESERVOIR_STRIDE_BYTES,
+      PATH_RESERVOIR_STRIDE_BYTES,
       FRAME_UNIFORMS_STRIDE_BYTES,
     ];
 
@@ -31,9 +31,9 @@ describe('GPU Struct Byte Alignment & WGSL Bundling', () => {
       expect(byteSize % 16).toBe(0);
     }
 
-    expect(STRUCT_FIELD_OFFSETS.GiReservoir.byteSize).toBe(48);
+    expect(STRUCT_FIELD_OFFSETS.PathReservoir.byteSize).toBe(64);
     expect(STRUCT_FIELD_OFFSETS.BvhNode.byteSize).toBe(32);
-    expect(STRUCT_FIELD_OFFSETS.FrameUniforms.byteSize).toBe(384);
+    expect(STRUCT_FIELD_OFFSETS.FrameUniforms.byteSize).toBe(480);
   });
 
   it('writes MaterialGPU fields at exact std430 byte offsets', () => {
@@ -104,9 +104,9 @@ describe('GPU Struct Byte Alignment & WGSL Bundling', () => {
     const entryShaders = [
       'src/shaders/raster/gbuffer.wgsl',
       'src/shaders/restir/direct_light.wgsl',
-      'src/shaders/restir/gi_initial.wgsl',
-      'src/shaders/restir/gi_temporal.wgsl',
-      'src/shaders/restir/gi_spatial.wgsl',
+      'src/shaders/restir/pt_initial.wgsl',
+      'src/shaders/restir/pt_temporal.wgsl',
+      'src/shaders/restir/pt_spatial.wgsl',
       'src/shaders/denoise/temporal_accum.wgsl',
       'src/shaders/denoise/atrous.wgsl',
       'src/shaders/raster/composite.wgsl',

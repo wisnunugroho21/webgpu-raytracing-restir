@@ -9,7 +9,11 @@ const RESTIR_FLAG_DENOISER : u32 = 1u << 3u;
 const RESTIR_FLAG_REFERENCE_MODE : u32 = 1u << 4u;
 const RESTIR_FLAG_SUN_LIGHT : u32 = 1u << 5u;
 const RESTIR_FLAG_HDRI : u32 = 1u << 6u;
-const RESTIR_FLAG_MULTI_BOUNCE : u32 = 1u << 7u;
+
+const RC_TYPE_INVALID : u32 = 0u;
+const RC_TYPE_SURFACE : u32 = 1u;
+const RC_TYPE_NEE_LIGHT : u32 = 2u;
+const RC_TYPE_PURE_REPLAY : u32 = 3u;
 
 const MATERIAL_FLAG_DOUBLE_SIDED : u32 = 1u << 0u;
 const MATERIAL_FLAG_ALPHA_MASK : u32 = 1u << 1u;
@@ -64,18 +68,22 @@ struct EmissiveTriangleGPU {
     radiance_prob : vec4<f32>, // xyz = emissive radiance, w = alias threshold prob
 };
 
-// 48-byte bandwidth-optimized ReSTIR GI reservoir (3 x 16 bytes, zero implicit padding).
-// Compresses normals via octahedral `snorm16x2` and HDR radiance via `RGB9E5` to halve
-// memory traffic across Initial, Temporal, and Spatial compute passes.
-struct GiReservoir {
-    samplePos : vec3<f32>,
-    packedSampleNorm : u32,
-    visiblePos : vec3<f32>,
-    packedVisNorm : u32,
-    packedRadiance : u32,
+// 64-byte bandwidth-optimized ReSTIR PT PathReservoir (4 x 16 bytes, zero implicit padding).
+// Stores both reconnection vertex x_k and predecessor x_{k-1} plus a register-resident
+// PBR material snapshot at x_k to eliminate source-path replay rays and texture fetches.
+struct PathReservoir {
+    rcVertexPos : vec3<f32>,
+    packedRcNormal : u32,
+    rcPreVertexPos : vec3<f32>,
+    initSeed : u32,
+    packedPathF : u32,
+    packedRcIrradiance : u32,
+    packedRcWi : u32,
+    packedRcMat : u32,
     weightSum : f32,
     targetPdf : f32,
-    M_and_age : u32,
+    rcRoughness : f32,
+    M_and_flags : u32,
 };
 
 struct FrameUniforms {
@@ -91,6 +99,9 @@ struct FrameUniforms {
     sunColor_exposure : vec4<f32>,
     sceneCounts : vec4<u32>,            // x=emissiveTriCount, y=instanceCount, z=maxBounces, w=spatialRadiusPx
     tuningParams : vec4<f32>,           // x=jacobianClamp, y=splitScreenX, z=hdriIntensity, w=tonemapMode
+    invPrevViewProj : mat4x4<f32>,      // Unprojects prevUV for exact temporal inverse shifts
+    prevCameraPos_pad : vec4<f32>,      // xyz = previous frame camera position
+    ptParams : vec4<f32>,               // x=minReconnectRoughness, y=minReconnectDist, z=maxReplayBounces, w=0
 };
 
 struct HitInfo {

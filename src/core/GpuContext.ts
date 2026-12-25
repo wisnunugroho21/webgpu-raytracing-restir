@@ -289,7 +289,7 @@ export class GpuContext {
     };
 
     const device = await adapter.requestDevice({
-      label: 'ReSTIR-GI-Device',
+      label: 'ReSTIR-PT-Device',
       requiredFeatures,
       requiredLimits,
     });

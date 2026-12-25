@@ -130,7 +130,7 @@ export class TonemapPass implements RenderPassNode {
         { binding: 0, resource: r.directLightView },
         // Final 4-iteration À-Trous output lands in atrousPingPong[1]
         { binding: 1, resource: r.atrousPingPongView[1] },
-        { binding: 2, resource: r.rawGiView },
+        { binding: 2, resource: r.rawIndirectView },
         { binding: 3, resource: r.referenceAccumView[currIdx] },
       ],
     });

@@ -32,7 +32,6 @@ import {
   FRAME_UNIFORMS_WORDS,
   RESTIR_FLAG_DENOISER,
   RESTIR_FLAG_HDRI,
-  RESTIR_FLAG_MULTI_BOUNCE,
   RESTIR_FLAG_REFERENCE_MODE,
   RESTIR_FLAG_SPATIAL,
   RESTIR_FLAG_SUN_LIGHT,
@@ -50,12 +49,12 @@ import {
 import { DenoiserPass } from './passes/DenoiserPass';
 import { DirectLightPass } from './passes/DirectLightPass';
 import { GBufferPass, type BindGroupProvider } from './passes/GBufferPass';
-import { RestirGiInitPass } from './passes/RestirGiInitPass';
+import { RestirPtInitPass } from './passes/RestirPtInitPass';
 import {
-  RestirGiSpatialPass,
+  RestirPtSpatialPass,
   type SpatialReuseConfigProvider,
-} from './passes/RestirGiSpatialPass';
-import { RestirGiTemporalPass } from './passes/RestirGiTemporalPass';
+} from './passes/RestirPtSpatialPass';
+import { RestirPtTemporalPass } from './passes/RestirPtTemporalPass';
 import { TonemapPass } from './passes/TonemapPass';
 
 /**
@@ -70,8 +69,10 @@ export interface RendererSettings {
   readonly enableVisibilityCheck: boolean;
   readonly maxTemporalM: number;
   readonly jacobianClamp: number;
-  readonly enableMultiBounce: boolean;
   readonly maxBounces: number;
+  readonly minReconnectRoughness: number;
+  readonly minReconnectDist: number;
+  readonly maxReplayBounces: number;
   readonly enableDenoiser: boolean;
   readonly referenceMode: boolean;
   readonly debugMode: DebugViewMode;
@@ -91,13 +92,15 @@ export const DEFAULT_RENDERER_SETTINGS: RendererSettings = {
   enableTemporalReuse: true,
   enableSpatialReuse: true,
   spatialPassCount: 1,
-  spatialTaps: 4,
-  spatialRadiusPx: 28,
+  spatialTaps: 3,
+  spatialRadiusPx: 26,
   enableVisibilityCheck: true,
   maxTemporalM: 20,
   jacobianClamp: 10.0,
-  enableMultiBounce: true,
-  maxBounces: 2,
+  maxBounces: 3,
+  minReconnectRoughness: 0.2,
+  minReconnectDist: 0.08,
+  maxReplayBounces: 4,
   enableDenoiser: true,
   referenceMode: false,
   debugMode: 'final',
@@ -136,7 +139,7 @@ export interface RendererCallbacks {
 }
 
 /**
- * Top-level WebGPU ReSTIR GI Path-Tracing Engine.
+ * Top-level WebGPU ReSTIR PT Path-Tracing Engine.
  * Designed to live outside Vue's deep reactive proxy (`shallowRef` / `markRaw`),
  * pushing throttled immutable snapshots to the Pinia UI store.
  */
@@ -165,7 +168,7 @@ export class PathTracerRenderer
   private gbufferBindGroups: readonly [GPUBindGroup, GPUBindGroup] | null = null;
   private gbufferResourcesRef: ViewportResources | null = null;
 
-  private readonly spatialPass: RestirGiSpatialPass;
+  private readonly spatialPass: RestirPtSpatialPass;
   private readonly denoiserPass: DenoiserPass;
 
   private settings: RendererSettings = DEFAULT_RENDERER_SETTINGS;
@@ -193,7 +196,7 @@ export class PathTracerRenderer
     frameUniformBuffer: GPUBuffer,
     frameBindGroup: GPUBindGroup,
     sceneBindGroup: GPUBindGroup,
-    spatialPass: RestirGiSpatialPass,
+    spatialPass: RestirPtSpatialPass,
     denoiserPass: DenoiserPass,
     callbacks: RendererCallbacks
   ) {
@@ -284,17 +287,17 @@ export class PathTracerRenderer
     const [
       gbufferPass,
       directPass,
-      giInitPass,
-      giTemporalPass,
-      giSpatialPass,
+      ptInitPass,
+      ptTemporalPass,
+      ptSpatialPass,
       denoiserPass,
       tonemapPass,
     ] = await Promise.all([
       GBufferPass.create(device, cache, layouts, scene, provider),
       DirectLightPass.create(device, cache, layouts, provider),
-      RestirGiInitPass.create(device, cache, layouts, provider),
-      RestirGiTemporalPass.create(device, cache, layouts, provider),
-      RestirGiSpatialPass.create(device, cache, layouts, provider, spatialCfgProvider),
+      RestirPtInitPass.create(device, cache, layouts, provider),
+      RestirPtTemporalPass.create(device, cache, layouts, provider),
+      RestirPtSpatialPass.create(device, cache, layouts, provider, spatialCfgProvider),
       DenoiserPass.create(device, cache, layouts, provider),
       TonemapPass.create(device, cache, layouts, gpu.presentationFormat, provider),
     ]);
@@ -302,9 +305,9 @@ export class PathTracerRenderer
     frameGraph.setPasses([
       gbufferPass,
       directPass,
-      giInitPass,
-      giTemporalPass,
-      giSpatialPass,
+      ptInitPass,
+      ptTemporalPass,
+      ptSpatialPass,
       denoiserPass,
       tonemapPass,
     ]);
@@ -321,7 +324,7 @@ export class PathTracerRenderer
       frameUniformBuffer,
       frameBindGroup,
       sceneBindGroup,
-      giSpatialPass,
+      ptSpatialPass,
       denoiserPass,
       callbacks
     );
@@ -601,7 +604,7 @@ export class PathTracerRenderer
   }
 
   /**
-   * Executes one complete hybrid raster + ReSTIR GI compute frame:
+   * Executes one complete hybrid raster + ReSTIR PT compute frame:
    * updates animated instances/camera, rebuilds dirty TLAS/emissives, uploads
    * `FrameUniforms`, dispatches all 7 FrameGraph passes, and commits previous
    * transforms for next frame's motion vectors.
@@ -715,7 +718,6 @@ export class PathTracerRenderer
     if (this.settings.referenceMode) flags |= RESTIR_FLAG_REFERENCE_MODE;
     if (this.settings.enableSunLight) flags |= RESTIR_FLAG_SUN_LIGHT;
     if (this.settings.enableHdri) flags |= RESTIR_FLAG_HDRI;
-    if (this.settings.enableMultiBounce) flags |= RESTIR_FLAG_MULTI_BOUNCE;
 
     u32[76] = flags >>> 0;
     u32[77] = this.settings.maxTemporalM >>> 0;
@@ -743,6 +745,19 @@ export class PathTracerRenderer
     f32[93] = this.settings.splitScreenX;
     f32[94] = this.settings.hdriIntensity;
     f32[95] = this.settings.tonemapMode === 'aces' ? 1.0 : 0.0;
+
+    // Previous frame inverse ViewProj + camera position for unbiased temporal inverse shifts
+    f32.set(cam.invPrevViewProj, 96);
+    f32[112] = cam.prevPosition[0] ?? 0;
+    f32[113] = cam.prevPosition[1] ?? 0;
+    f32[114] = cam.prevPosition[2] ?? 0;
+    f32[115] = 0;
+
+    // ReSTIR PT Hybrid Shift parameters
+    f32[116] = this.settings.minReconnectRoughness;
+    f32[117] = this.settings.minReconnectDist;
+    f32[118] = this.settings.maxReplayBounces;
+    f32[119] = 0;
 
     this.gpu.device.queue.writeBuffer(this.frameUniformBuffer, 0, this.frameStaging);
   }

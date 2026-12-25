@@ -224,7 +224,7 @@ export class DenoiserPass implements RenderPassNode {
       label: `BindGroup-DenoiserTemporal-${currIdx}`,
       layout: this.temporalLayout,
       entries: [
-        { binding: 0, resource: r.rawGiView },
+        { binding: 0, resource: r.rawIndirectView },
         { binding: 1, resource: r.denoiseColorView[prevIdx] },
         { binding: 2, resource: r.denoiseMomentsView[prevIdx] },
         { binding: 3, resource: r.denoiseColorView[currIdx] },

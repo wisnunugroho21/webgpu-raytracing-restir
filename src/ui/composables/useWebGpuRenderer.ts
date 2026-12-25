@@ -80,7 +80,7 @@ export function useWebGpuRenderer(canvasRef: Ref<HTMLCanvasElement | null>) {
       resizeObserver.observe(canvas);
 
       engine.start();
-      store.setReady(true, `ReSTIR GI active on ${engine.activeAdapter.label}`);
+      store.setReady(true, `ReSTIR PT active on ${engine.activeAdapter.label}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       store.setError(msg);
@@ -90,7 +90,7 @@ export function useWebGpuRenderer(canvasRef: Ref<HTMLCanvasElement | null>) {
 
   /**
    * Live-switches the active WebGPU adapter/device while preserving camera pose
-   * and ReSTIR GI settings. Unconfigures and destroys the old device cleanly first.
+   * and ReSTIR PT settings. Unconfigures and destroys the old device cleanly first.
    */
   async function selectGpu(preference: GpuAdapterPreference): Promise<void> {
     if (store.isSwitchingGpu) {

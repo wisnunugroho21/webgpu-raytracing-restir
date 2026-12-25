@@ -34,7 +34,7 @@ function computeJacobianCpu(
   return (cosT * dSqS) / (cosS * dSqT);
 }
 
-describe('ReSTIR GI Reservoir Packing & Geometry Shift Jacobian Math', () => {
+describe('ReSTIR PT Reservoir Packing & Geometry Shift Jacobian Math', () => {
   it('round-trips octahedral unit normals with < 1e-4 angular error across all octants', () => {
     const testDirs: readonly (readonly [number, number, number])[] = [
       [1, 0, 0],

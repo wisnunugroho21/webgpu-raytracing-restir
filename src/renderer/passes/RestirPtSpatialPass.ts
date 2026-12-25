@@ -4,7 +4,7 @@ import type {
   ViewportResources,
 } from '../../core/FrameGraph';
 import type { PipelineCache } from '../../core/PipelineCache';
-import giSpatialWgsl from '../../shaders/restir/gi_spatial.wgsl';
+import ptSpatialWgsl from '../../shaders/restir/pt_spatial.wgsl';
 import type { SharedLayouts } from '../SharedBindGroups';
 import type { BindGroupProvider } from './GBufferPass';
 
@@ -18,18 +18,17 @@ export interface SpatialReuseConfigProvider {
 }
 
 /**
- * Pass 5 (ReSTIR GI Spatial Resampling): executes 1 or 2 ping-pong spatial reuse
- * iterations using blue-noise-rotated Vogel disk neighbors, Geometry Shift Jacobian
- * `|J_{q -> p}|`, shadow-ray visibility validation, and defensive Pairwise MIS.
- * On the final iteration, evaluates demodulated indirect radiance into `rawGiTex`.
+ * Pass 5 (ReSTIR PT Spatial Hybrid Shift Reuse):
+ * Executes 1 or 2 ping-pong spatial reuse iterations with forward/inverse Hybrid
+ * Shifts and Generalized Defensive Pairwise MIS (staying strictly at 8 storage
+ * buffers). On the final iteration, outputs demodulated indirect `F * W` to `rawIndirectTex`.
  */
-export class RestirGiSpatialPass implements RenderPassNode {
-  public readonly name = '5. ReSTIR GI Spatial';
+export class RestirPtSpatialPass implements RenderPassNode {
+  public readonly name = '5. ReSTIR PT Spatial';
   private readonly pipeline: GPUComputePipeline;
   private readonly passLayout: GPUBindGroupLayout;
   private readonly bindings: BindGroupProvider;
   private readonly configProvider: SpatialReuseConfigProvider;
-  // Separate 16-byte uniform buffers per iteration prevent queue.writeBuffer clobbering
   private readonly iterUniformBuffers: readonly [GPUBuffer, GPUBuffer];
   private cachedResourcesRef: ViewportResources | null = null;
   private cachedIter0Groups: readonly [GPUBindGroup, GPUBindGroup] | null = null;
@@ -55,9 +54,9 @@ export class RestirGiSpatialPass implements RenderPassNode {
     layouts: SharedLayouts,
     bindings: BindGroupProvider,
     configProvider: SpatialReuseConfigProvider
-  ): Promise<RestirGiSpatialPass> {
+  ): Promise<RestirPtSpatialPass> {
     const passLayout = device.createBindGroupLayout({
-      label: 'Layout-RestirGiSpatial-Group3',
+      label: 'Layout-RestirPtSpatial-Group3',
       entries: [
         {
           binding: 0,
@@ -82,9 +81,9 @@ export class RestirGiSpatialPass implements RenderPassNode {
       ],
     });
 
-    const module = cache.getOrCreateShaderModule('RestirGiSpatialPass', giSpatialWgsl);
+    const module = cache.getOrCreateShaderModule('RestirPtSpatialPass', ptSpatialWgsl);
     const pipelineLayout = device.createPipelineLayout({
-      label: 'Layout-RestirGiSpatialPass',
+      label: 'Layout-RestirPtSpatialPass',
       bindGroupLayouts: [
         layouts.frameLayout,
         layouts.sceneLayout,
@@ -93,24 +92,24 @@ export class RestirGiSpatialPass implements RenderPassNode {
       ],
     });
 
-    const pipeline = await cache.getOrCreateComputePipeline('RestirGiSpatialPass', {
-      label: 'Pipeline-RestirGiSpatialPass',
+    const pipeline = await cache.getOrCreateComputePipeline('RestirPtSpatialPass', {
+      label: 'Pipeline-RestirPtSpatialPass',
       layout: pipelineLayout,
       compute: { module, entryPoint: 'main' },
     });
 
     const iter0Buf = device.createBuffer({
-      label: 'SpatialParams-Iter0',
+      label: 'PtSpatialParams-Iter0',
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     const iter1Buf = device.createBuffer({
-      label: 'SpatialParams-Iter1',
+      label: 'PtSpatialParams-Iter1',
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
-    return new RestirGiSpatialPass(pipeline, passLayout, bindings, configProvider, [
+    return new RestirPtSpatialPass(pipeline, passLayout, bindings, configProvider, [
       iter0Buf,
       iter1Buf,
     ]);
@@ -123,28 +122,28 @@ export class RestirGiSpatialPass implements RenderPassNode {
       this.cachedIter0Groups = [
         this.buildGroup(
           ctx.device,
-          r.reservoirTemporalBuffers[0],
-          r.reservoirSpatialBuffers[0],
-          r.rawGiView,
+          r.pathReservoirTemporalBuffers[0],
+          r.pathReservoirSpatialBuffers[0],
+          r.rawIndirectView,
           this.iterUniformBuffers[0],
-          'SpatialIter0-P0'
+          'PtSpatialIter0-P0'
         ),
         this.buildGroup(
           ctx.device,
-          r.reservoirTemporalBuffers[1],
-          r.reservoirSpatialBuffers[0],
-          r.rawGiView,
+          r.pathReservoirTemporalBuffers[1],
+          r.pathReservoirSpatialBuffers[0],
+          r.rawIndirectView,
           this.iterUniformBuffers[0],
-          'SpatialIter0-P1'
+          'PtSpatialIter0-P1'
         ),
       ];
       this.cachedIter1Group = this.buildGroup(
         ctx.device,
-        r.reservoirSpatialBuffers[0],
-        r.reservoirSpatialBuffers[1],
-        r.rawGiView,
+        r.pathReservoirSpatialBuffers[0],
+        r.pathReservoirSpatialBuffers[1],
+        r.rawIndirectView,
         this.iterUniformBuffers[1],
-        'SpatialIter1'
+        'PtSpatialIter1'
       );
     }
 
@@ -192,7 +191,7 @@ export class RestirGiSpatialPass implements RenderPassNode {
     device: GPUDevice,
     inBuf: GPUBuffer,
     outBuf: GPUBuffer,
-    rawGiView: GPUTextureView,
+    rawIndirectView: GPUTextureView,
     paramsBuf: GPUBuffer,
     label: string
   ): GPUBindGroup {
@@ -202,7 +201,7 @@ export class RestirGiSpatialPass implements RenderPassNode {
       entries: [
         { binding: 0, resource: { buffer: inBuf } },
         { binding: 1, resource: { buffer: outBuf } },
-        { binding: 2, resource: rawGiView },
+        { binding: 2, resource: rawIndirectView },
         { binding: 3, resource: { buffer: paramsBuf } },
       ],
     });

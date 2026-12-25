@@ -15,8 +15,9 @@
 @group(1) @binding(3) var gbEmissive : texture_2d<f32>;
 @group(1) @binding(4) var gbDepth : texture_depth_2d;
 @group(1) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
+@group(1) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
-@group(2) @binding(0) var rawGiTex : texture_2d<f32>;
+@group(2) @binding(0) var rawIndirectTex : texture_2d<f32>;
 @group(2) @binding(1) var prevColorTex : texture_2d<f32>;
 @group(2) @binding(2) var prevMomentsTex : texture_2d<f32>;
 @group(2) @binding(3) var outColorTex : texture_storage_2d<rgba16float, write>;
@@ -32,16 +33,16 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     }
 
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let rawGi = sanitizeRadiance(textureLoad(rawGiTex, coord, 0).rgb);
+    let rawIndirect = sanitizeRadiance(textureLoad(rawIndirectTex, coord, 0).rgb);
     let gbNorm = textureLoad(gbNormalRoughDepth, coord, 0);
     let currDepth = gbNorm.w;
-    // Demodulate total lighting (`direct + rawGi`, or `rawGi` alone in GI-only view)
+    // Demodulate total lighting (`direct + rawIndirect`, or `rawIndirect` alone in Indirect-only view)
     // before temporal/spatial filtering so high-frequency albedo textures remain razor-sharp.
     let gbAlbedo = textureLoad(gbAlbedoMetallic, coord, 0);
     let remodFactor = max(mix(gbAlbedo.rgb, vec3<f32>(1.0), gbAlbedo.a), vec3<f32>(0.05));
     let directDemod = sanitizeRadiance(textureLoad(directLightTex, coord, 0).rgb / remodFactor);
     let debugMode = frame.restirConfig.w;
-    let currInput = select(directDemod + rawGi, rawGi, debugMode == 1u);
+    let currInput = select(directDemod + rawIndirect, rawIndirect, debugMode == 1u);
 
     if (currDepth <= 0.0 || (frame.restirConfig.x & RESTIR_FLAG_DENOISER) == 0u || frame.resolution_frame_accum.z == 0u) {
         let l = luminance(currInput);

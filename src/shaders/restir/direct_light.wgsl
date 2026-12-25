@@ -10,13 +10,14 @@
 @group(2) @binding(3) var gbEmissive : texture_2d<f32>;
 @group(2) @binding(4) var gbDepth : texture_depth_2d;
 @group(2) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
+@group(2) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
 @group(3) @binding(0) var directLightOut : texture_storage_2d<rgba16float, write>;
 @group(3) @binding(1) var referenceAccumPrev : texture_2d<f32>;
 @group(3) @binding(2) var referenceAccumOut : texture_storage_2d<rgba32float, write>;
 
 // Progressive unbiased multi-bounce Monte Carlo path tracer used as ground-truth
-// reference (`referenceMode` / `splitReference`) to validate ReSTIR GI convergence and energy conservation.
+// reference (`referenceMode` / `splitReference`) to validate ReSTIR PT convergence and energy conservation.
 fn traceReferencePath(
     pixel : vec2<u32>,
     res : vec2<f32>,

@@ -1,6 +1,6 @@
 /**
  * Application entry point mounting the Vue 3 + Pinia inspector shell over the
- * full-viewport WebGPU ReSTIR GI canvas.
+ * full-viewport WebGPU ReSTIR PT canvas.
  */
 import { createPinia } from 'pinia';
 import { createApp } from 'vue';

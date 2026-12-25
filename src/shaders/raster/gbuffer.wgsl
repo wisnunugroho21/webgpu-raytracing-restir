@@ -106,7 +106,7 @@ fn fs_main(in : VertexOutput) -> GBufferOutput {
     }
 
     // Compute unjittered screen-space velocity (`currUV - prevUV`) for temporal reprojection
-    // in both ReSTIR GI Temporal Reuse and SVGF Temporal Accumulation.
+    // in both ReSTIR PT Temporal Reuse and SVGF Temporal Accumulation.
     let currNdc = in.currUnjitteredClip.xy / max(abs(in.currUnjitteredClip.w), 1e-6);
     let prevNdc = in.prevClip.xy / max(abs(in.prevClip.w), 1e-6);
     let currUv = vec2<f32>(currNdc.x * 0.5 + 0.5, 0.5 - currNdc.y * 0.5);

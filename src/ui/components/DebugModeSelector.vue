@@ -10,14 +10,14 @@ const store = useRendererStore();
 
 const DEBUG_MODES: readonly { id: DebugViewMode; label: string }[] = [
   { id: 'final', label: 'Final' },
-  { id: 'giOnly', label: 'GI Only' },
+  { id: 'indirectOnly', label: 'Indirect PT' },
   { id: 'directOnly', label: 'Direct' },
   { id: 'albedo', label: 'Albedo' },
   { id: 'normal', label: 'Normals' },
   { id: 'roughnessMetallic', label: 'Rough/Met' },
   { id: 'motionVectors', label: 'Motion' },
   { id: 'bvhHeatmap', label: 'BVH Heat' },
-  { id: 'splitReference', label: 'Split Ref|GI' },
+  { id: 'splitReference', label: 'Split Ref|PT' },
 ];
 
 function selectMode(mode: DebugViewMode): void {

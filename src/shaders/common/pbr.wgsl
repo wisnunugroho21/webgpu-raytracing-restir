@@ -85,7 +85,7 @@ fn evalBsdf(
 }
 
 /**
- * Albedo-demodulated BSDF evaluation used for ReSTIR GI target PDF & denoiser
+ * Albedo-demodulated BSDF evaluation used for ReSTIR PT target PDF & denoiser
  * irradiance separation so dark surface textures preserve indirect GI sharpness.
  */
 fn evalBsdfDemod(

@@ -15,6 +15,7 @@
 @group(1) @binding(3) var gbEmissive : texture_2d<f32>;
 @group(1) @binding(4) var gbDepth : texture_depth_2d;
 @group(1) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
+@group(1) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
 @group(2) @binding(0) var inColorTex : texture_2d<f32>;
 @group(2) @binding(1) var inMomentsTex : texture_2d<f32>;

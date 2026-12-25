@@ -8,7 +8,7 @@ const INV_PI : f32 = 0.31830988618;
 const EPSILON : f32 = 1e-6;
 const RAY_T_MAX : f32 = 1e20;
 
-// Rec. 709 relative luminance used as the scalar ReSTIR GI target function p_hat
+// Rec. 709 relative luminance used as the scalar ReSTIR PT target function p_hat
 // and for SVGF temporal variance estimation.
 fn luminance(c : vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
