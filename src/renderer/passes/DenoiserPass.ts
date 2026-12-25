@@ -1,13 +1,15 @@
 import type {
   FramePassContext,
-  RenderPassNode,
   ViewportResources,
 } from '../../core/FrameGraph';
 import type { PipelineCache } from '../../core/PipelineCache';
 import atrousWgsl from '../../shaders/denoise/atrous.wgsl';
 import temporalAccumWgsl from '../../shaders/denoise/temporal_accum.wgsl';
 import type { SharedLayouts } from '../SharedBindGroups';
-import type { BindGroupProvider } from './GBufferPass';
+import type {
+  BindGroupProvider,
+  DisposableRenderPassNode,
+} from './PassContracts';
 
 /** Dyadic À-Trous filter dilation steps covering a ~33x33 effective footprint in 4 passes. */
 const ATROUS_STEP_SIZES = [1, 2, 4, 8] as const;
@@ -19,7 +21,7 @@ const ATROUS_STEP_SIZES = [1, 2, 4, 8] as const;
  * - Sub-pass 6B (`atrous.wgsl`): runs 4 roughness-adaptive À-Trous wavelet
  *   iterations and remodulates Diffuse + Specular + Emissive into `hdrResolvedTex`.
  */
-export class DenoiserPass implements RenderPassNode {
+export class DenoiserPass implements DisposableRenderPassNode {
   public readonly name = '6. Dual SVGF Denoiser';
   private readonly temporalPipeline: GPUComputePipeline;
   private readonly atrousPipeline: GPUComputePipeline;

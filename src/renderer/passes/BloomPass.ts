@@ -1,21 +1,23 @@
 import {
   BLOOM_MIP_COUNT,
   type FramePassContext,
-  type RenderPassNode,
   type ViewportResources,
 } from '../../core/FrameGraph';
 import type { PipelineCache } from '../../core/PipelineCache';
 import bloomDownWgsl from '../../shaders/post/bloom_downsample.wgsl';
 import bloomUpWgsl from '../../shaders/post/bloom_upsample.wgsl';
 import type { SharedLayouts } from '../SharedBindGroups';
-import type { BindGroupProvider } from './GBufferPass';
+import type {
+  BindGroupProvider,
+  DisposableRenderPassNode,
+} from './PassContracts';
 
 /**
  * Pass 8 (5-Level Jimenez Dual-Filter Physical HDR Bloom):
  * Downsamples `taaHistoryTex[curr]` across 5 half-resolution mips with Karis
  * firefly weighting, then progressively tent-upsamples into `bloomUpMips[0]`.
  */
-export class BloomPass implements RenderPassNode {
+export class BloomPass implements DisposableRenderPassNode {
   public readonly name = '8. Physical HDR Bloom';
   private readonly downPipeline: GPUComputePipeline;
   private readonly upPipeline: GPUComputePipeline;
@@ -48,6 +50,7 @@ export class BloomPass implements RenderPassNode {
     this.upUniformBuffers = upUniformBuffers;
   }
 
+  /** Compiles the `shader-f16`-specialized Karis downsample and tent upsample pipelines. */
   public static async create(
     device: GPUDevice,
     cache: PipelineCache,
@@ -159,6 +162,7 @@ export class BloomPass implements RenderPassNode {
     );
   }
 
+  /** Runs the 5-level progressive downsample followed by 4-level tent upsample. */
   public execute(ctx: FramePassContext): void {
     const r = ctx.resources;
     if (
@@ -206,6 +210,7 @@ export class BloomPass implements RenderPassNode {
     pass.end();
   }
 
+  /** Releases per-mip dimension uniform buffers. */
   public destroy(): void {
     for (const buf of this.downUniformBuffers) {
       buf.destroy();

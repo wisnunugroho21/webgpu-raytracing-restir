@@ -6,20 +6,8 @@
 // - Specialized to hardware `f16` (`half`/`half3`) when `shader-f16` is supported
 // ============================================================================
 
-#include "../common/types.wgsl"
+#include "../common/gbuffer_group1.wgsl"
 #include "../common/pbr.wgsl"
-
-@group(0) @binding(0) var<uniform> frame : FrameUniforms;
-@group(0) @binding(1) var linearSampler : sampler;
-@group(0) @binding(2) var nearestSampler : sampler;
-
-@group(1) @binding(0) var gbNormalRoughDepth : texture_2d<f32>;
-@group(1) @binding(1) var gbAlbedoMetallic : texture_2d<f32>;
-@group(1) @binding(2) var gbMotionMeta : texture_2d<f32>;
-@group(1) @binding(3) var gbEmissive : texture_2d<f32>;
-@group(1) @binding(4) var gbDepth : texture_depth_2d;
-@group(1) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
-@group(1) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
 @group(2) @binding(0) var inDiffColorTex : texture_2d<f32>;
 @group(2) @binding(1) var inDiffMomentsTex : texture_2d<f32>;
@@ -63,6 +51,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     if (denoiserOn) {
         let centerRough = centerGb.z;
+        // Mirrors (< 0.06 roughness) bypass spatial blur completely so sharp reflections
+        // remain crisp; mid-roughness surfaces only blur on small dilation steps (<= 4 px).
         let doSpecFilter = centerRough >= 0.06 && (atrousParams.x <= 4u || centerRough >= 0.25);
         let doDiffFilter =
             centerDiff.a > 1e-7 || dot(centerDiff.rgb, centerDiff.rgb) > 1e-10;

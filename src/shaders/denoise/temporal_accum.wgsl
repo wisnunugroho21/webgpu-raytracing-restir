@@ -5,20 +5,8 @@
 // Uses 15 sampled textures (<= 16) and 4 storage textures (<= 4) — 100% baseline compliant.
 // ============================================================================
 
-#include "../common/types.wgsl"
+#include "../common/gbuffer_group1.wgsl"
 #include "../common/math.wgsl"
-
-@group(0) @binding(0) var<uniform> frame : FrameUniforms;
-@group(0) @binding(1) var linearSampler : sampler;
-@group(0) @binding(2) var nearestSampler : sampler;
-
-@group(1) @binding(0) var gbNormalRoughDepth : texture_2d<f32>;
-@group(1) @binding(1) var gbAlbedoMetallic : texture_2d<f32>;
-@group(1) @binding(2) var gbMotionMeta : texture_2d<f32>;
-@group(1) @binding(3) var gbEmissive : texture_2d<f32>;
-@group(1) @binding(4) var gbDepth : texture_depth_2d;
-@group(1) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
-@group(1) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
 @group(2) @binding(0) var directDiffTex : texture_2d<f32>;
 @group(2) @binding(1) var directSpecTex : texture_2d<f32>;

@@ -48,6 +48,10 @@ interface ChildSlot {
  * executes zero leaf-node memory fetches.
  *
  * Deliberately uses flat typed-array mutations internally for zero-GC build speed.
+ *
+ * @param packedVertices - 48-byte-strided `PackedVertex` float buffer.
+ * @param indices - Raw mesh triangle index buffer (`triCount * 3` indices).
+ * @returns Relocatable 64-byte `BvhNode` buffer, leaf-ordered indices, and local AABB.
  */
 export function buildBlas(
   packedVertices: Float32Array,
@@ -572,6 +576,11 @@ export function buildBlas(
 /**
  * Offsets all interior child pointers in a local 64-byte `BvhPairNode` BLAS buffer
  * by `blasRootOffset` so the BLAS lives seamlessly inside the global `bvhArena`.
+ *
+ * @param localNodesBuffer - Local-indexed BLAS buffer from `buildBlas()`.
+ * @param nodeCount - Number of 64-byte dual-child nodes in the BLAS.
+ * @param blasRootOffset - Element offset allocated in `SceneManager.bvhArena`.
+ * @returns New relocated `ArrayBuffer` ready for GPU upload.
  */
 export function relocateBlasNodes(
   localNodesBuffer: ArrayBuffer,

@@ -1,3 +1,5 @@
+// Fullscreen-triangle vertex shader using vertex-index bit tricks (0..2 -> oversized
+// clip-space triangle covering [-1, 1]^2) so zero vertex buffers are needed for mip blits.
 const MIPMAP_BLIT_WGSL = /* wgsl */ `
 @group(0) @binding(0) var srcTex : texture_2d<f32>;
 @group(0) @binding(1) var linearSamp : sampler;
@@ -82,6 +84,10 @@ export class MipmapGenerator {
   /**
    * Downsamples mip `0` down to `mipLevelCount - 1` for one specific layer of a
    * `2d-array` texture in a single command submission.
+   *
+   * @param texture - Target `rgba8unorm` `2d-array` texture created with `RENDER_ATTACHMENT`.
+   * @param layer - Zero-based array layer whose mip chain should be generated.
+   * @param mipLevelCount - Total number of mip levels allocated on `texture`.
    */
   public generateForArrayLayer(
     texture: GPUTexture,

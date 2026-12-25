@@ -6,7 +6,7 @@ import type {
 import type { PipelineCache } from '../../core/PipelineCache';
 import directLightWgsl from '../../shaders/restir/direct_light.wgsl';
 import type { SharedLayouts } from '../SharedBindGroups';
-import type { BindGroupProvider } from './GBufferPass';
+import type { BindGroupProvider } from './PassContracts';
 
 /**
  * Pass 2 (Compute Ray Tracing): evaluates 1-spp direct illumination (Vose Alias Table

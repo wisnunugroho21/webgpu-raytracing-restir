@@ -6,20 +6,9 @@
 // Sky / skipped pixels write empty outputs directly. Uses 0 scene buffers (3 storage total).
 // ============================================================================
 
+#include "../common/gbuffer_group1.wgsl"
 #include "../common/rng.wgsl"
 #include "./pt_types.wgsl"
-
-@group(0) @binding(0) var<uniform> frame : FrameUniforms;
-@group(0) @binding(1) var linearSampler : sampler;
-@group(0) @binding(2) var nearestSampler : sampler;
-
-@group(1) @binding(0) var gbNormalRoughDepth : texture_2d<f32>;
-@group(1) @binding(1) var gbAlbedoMetallic : texture_2d<f32>;
-@group(1) @binding(2) var gbMotionMeta : texture_2d<f32>;
-@group(1) @binding(3) var gbEmissive : texture_2d<f32>;
-@group(1) @binding(4) var gbDepth : texture_depth_2d;
-@group(1) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
-@group(1) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
 struct SpatialPassUniforms {
     passIndex : u32,
@@ -48,6 +37,8 @@ struct SpatialIndirectArgs {
 @group(2) @binding(6) var indirectSpecularOut : texture_storage_2d<rgba16float, write>;
 @group(2) @binding(7) var<uniform> spatialCfg : SpatialPassUniforms;
 
+// Returns true when a reservoir has no prefix-replay bounce (`k == 2` reconnection or empty),
+// guaranteeing `shiftPathReconnectionK2` yields bit-identical results to full `shiftPath`.
 fn isK2ReconnectionOnly(r : PathReservoir) -> bool {
     let rcType = getPtRcType(r);
     if (rcType == RC_TYPE_INVALID) {
@@ -163,6 +154,9 @@ fn classifyMain(
     }
 }
 
+// Computes indirect workgroup counts (32 threads/group) and writes `0xffffffffu` sentinels
+// into trailing slots of the final partial workgroup so worker kernels never need a 9th
+// storage buffer binding to know queue lengths (staying strictly <= 8 storage buffers).
 @compute @workgroup_size(1, 1, 1)
 fn finalizeArgs() {
     let width = frame.resolution_frame_accum.x;

@@ -2,21 +2,9 @@
 // Pass 9: Bloom Composite, AgX / ACES Tone Mapping, 1-LSB Dithering & Debug Views
 // ============================================================================
 
-#include "../common/types.wgsl"
+#include "../common/gbuffer_group1.wgsl"
 #include "../common/math.wgsl"
 #include "../common/rng.wgsl"
-
-@group(0) @binding(0) var<uniform> frame : FrameUniforms;
-@group(0) @binding(1) var linearSampler : sampler;
-@group(0) @binding(2) var nearestSampler : sampler;
-
-@group(1) @binding(0) var gbNormalRoughDepth : texture_2d<f32>;
-@group(1) @binding(1) var gbAlbedoMetallic : texture_2d<f32>;
-@group(1) @binding(2) var gbMotionMeta : texture_2d<f32>;
-@group(1) @binding(3) var gbEmissive : texture_2d<f32>;
-@group(1) @binding(4) var gbDepth : texture_depth_2d;
-@group(1) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
-@group(1) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
 @group(2) @binding(0) var taaHdrTex : texture_2d<f32>;
 @group(2) @binding(1) var bloomTex : texture_2d<f32>;

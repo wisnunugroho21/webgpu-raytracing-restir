@@ -7,90 +7,9 @@
 
 #include "./hybrid_shift.wgsl"
 #include "./pt_mis.wgsl"
-
-@group(2) @binding(0) var gbNormalRoughDepth : texture_2d<f32>;
-@group(2) @binding(1) var gbAlbedoMetallic : texture_2d<f32>;
-@group(2) @binding(2) var gbMotionMeta : texture_2d<f32>;
-@group(2) @binding(3) var gbEmissive : texture_2d<f32>;
-@group(2) @binding(4) var gbDepth : texture_depth_2d;
-@group(2) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
-@group(2) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
+#include "../common/gbuffer_group2.wgsl"
 
 @group(3) @binding(0) var<storage, read_write> outReservoirs : array<PathReservoir>;
-
-struct DeterministicLightHit {
-    pos : vec3<f32>,
-    normal : vec3<f32>,
-    dir : vec3<f32>,
-    dist : f32,
-    radiance : vec3<f32>,
-    pdfSolid : f32,
-    valid : bool,
-};
-
-fn sampleDeterministicEmissive(
-    shadePos : vec3<f32>,
-    initSeed : u32,
-    bounce : u32
-) -> DeterministicLightHit {
-    var out : DeterministicLightHit;
-    out.valid = false;
-    out.pos = vec3<f32>(0.0);
-    out.normal = vec3<f32>(0.0, 1.0, 0.0);
-    out.dir = vec3<f32>(0.0, 1.0, 0.0);
-    out.dist = 0.0;
-    out.radiance = vec3<f32>(0.0);
-    out.pdfSolid = 0.0;
-
-    let count = frame.sceneCounts.x;
-    if (count == 0u) {
-        return out;
-    }
-
-    let uCol = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COL);
-    let uCoin = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COIN);
-    let col = min(count - 1u, u32(floor(uCol * f32(count))));
-    var tri = emissiveTris[col];
-    if (uCoin >= tri.radiance_prob.w) {
-        let aliasIdx = min(count - 1u, bitcast<u32>(tri.e2_alias.w));
-        tri = emissiveTris[aliasIdx];
-    }
-
-    let uTri = sampleBounceVec2(initSeed, bounce, RNG_DIM_NEE_TRI_U, RNG_DIM_NEE_TRI_V);
-    let su = sqrt(clamp(uTri.x, 0.0, 1.0));
-    let b0 = 1.0 - su;
-    let b1 = uTri.y * su;
-    let lightPos = tri.v0_area.xyz + tri.e1_pmf.xyz * b0 + tri.e2_alias.xyz * b1;
-
-    let toLight = lightPos - shadePos;
-    let distSq = dot(toLight, toLight);
-    if (distSq < 1e-6) {
-        return out;
-    }
-    let dist = sqrt(distSq);
-    let dir = toLight / dist;
-    let lightN = safeNormalize(cross(tri.e1_pmf.xyz, tri.e2_alias.xyz));
-    let cosLight = abs(dot(lightN, -dir));
-    if (cosLight < 1e-4) {
-        return out;
-    }
-
-    let area = max(tri.v0_area.w, 1e-6);
-    let pmf = max(tri.e1_pmf.w, 1e-7);
-    let pdfSolid = ((pmf / area) * distSq) / cosLight;
-    if (pdfSolid <= 1e-6) {
-        return out;
-    }
-
-    out.pos = lightPos;
-    out.normal = lightN;
-    out.dir = dir;
-    out.dist = dist;
-    out.radiance = tri.radiance_prob.xyz;
-    out.pdfSolid = pdfSolid;
-    out.valid = true;
-    return out;
-}
 
 @compute @workgroup_size(8, 4, 1)
 fn main(

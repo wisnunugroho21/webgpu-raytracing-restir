@@ -6,7 +6,7 @@ import type {
 import type { PipelineCache } from '../../core/PipelineCache';
 import ptInitialWgsl from '../../shaders/restir/pt_initial.wgsl';
 import type { SharedLayouts } from '../SharedBindGroups';
-import type { BindGroupProvider } from './GBufferPass';
+import type { BindGroupProvider } from './PassContracts';
 
 /**
  * Pass 3 (ReSTIR PT Initial Multi-Bounce Path Candidates):

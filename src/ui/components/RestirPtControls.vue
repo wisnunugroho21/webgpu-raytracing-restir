@@ -1,53 +1,141 @@
 <script setup lang="ts">
 /**
- * Real-time controls for the pure ReSTIR PT pipeline (Temporal/Spatial Hybrid
- * Shift reuse, path bounce depth, reconnection roughness & distance thresholds,
- * spatial taps/passes/radius, Jacobian clamp, visibility rays), SVGF denoiser,
- * Reference Path Tracer toggle, lighting, and AgX/ACES tone mapping.
+ * Real-time controls for the ReSTIR PT pipeline, lighting & tone mapping, and
+ * visual quality post-processing. Control definitions are declarative arrays so
+ * adding new shader parameters requires a single typed descriptor entry.
  */
+import type { RendererSettings } from '../../renderer/RendererSettings';
 import { useRendererStore } from '../stores/useRendererStore';
+
+type BooleanSettingKey = {
+  [K in keyof RendererSettings]: RendererSettings[K] extends boolean ? K : never;
+}[keyof RendererSettings];
+
+type NumericSettingKey = {
+  [K in keyof RendererSettings]: RendererSettings[K] extends number ? K : never;
+}[keyof RendererSettings];
+
+interface ToggleDescriptor {
+  readonly key: BooleanSettingKey;
+  readonly label: string;
+}
+
+interface SliderDescriptor {
+  readonly key: NumericSettingKey;
+  readonly label: string;
+  readonly min: number;
+  readonly max: number;
+  readonly step: number;
+  readonly decimals?: number;
+  readonly suffix?: string;
+  readonly visibleWhen?: (s: RendererSettings) => boolean;
+}
 
 const store = useRendererStore();
 
-function toggle(
-  key:
-    | 'enableTemporalReuse'
-    | 'enableSpatialReuse'
-    | 'enableVisibilityCheck'
-    | 'enableDenoiser'
-    | 'referenceMode'
-    | 'enableSunLight'
-    | 'enableHdri'
-    | 'animateOrb'
-    | 'enableTaa'
-    | 'enableBloom'
-    | 'enableMultiScatterGgx'
-    | 'enableDirectMis'
-    | 'enableVirtualReproj'
-): void {
+const PIPELINE_TOGGLES: readonly ToggleDescriptor[] = [
+  { key: 'enableTemporalReuse', label: 'Temporal Hybrid Shift' },
+  { key: 'enableSpatialReuse', label: 'Spatial Hybrid Shift' },
+  { key: 'enableVisibilityCheck', label: 'Reconnection Visibility Ray' },
+  { key: 'enableDenoiser', label: 'SVGF À-Trous Denoiser' },
+  { key: 'referenceMode', label: 'Ground-Truth Ref PT' },
+  { key: 'animateOrb', label: 'Animate Emissive Orb' },
+];
+
+const PIPELINE_SLIDERS: readonly SliderDescriptor[] = [
+  { key: 'maxBounces', label: 'Max Path Bounces', min: 1, max: 6, step: 1 },
+  {
+    key: 'minReconnectRoughness',
+    label: 'Reconnect Roughness (α_min)',
+    min: 0.05,
+    max: 0.5,
+    step: 0.01,
+    decimals: 2,
+  },
+  {
+    key: 'minReconnectDist',
+    label: 'Min Reconnect Dist (m)',
+    min: 0.01,
+    max: 0.3,
+    step: 0.01,
+    decimals: 2,
+  },
+  { key: 'maxTemporalM', label: 'Temporal M-Cap', min: 1, max: 40, step: 1 },
+  { key: 'spatialTaps', label: 'Spatial Taps (K)', min: 1, max: 6, step: 1 },
+  { key: 'spatialRadiusPx', label: 'Spatial Radius (px)', min: 6, max: 64, step: 2 },
+  {
+    key: 'jacobianClamp',
+    label: 'Jacobian Clamp |J|',
+    min: 2,
+    max: 25,
+    step: 0.5,
+    decimals: 1,
+  },
+];
+
+const LIGHTING_TOGGLES: readonly ToggleDescriptor[] = [
+  { key: 'enableSunLight', label: 'Directional Sun' },
+  { key: 'enableHdri', label: 'HDRI Environment' },
+];
+
+const LIGHTING_SLIDERS: readonly SliderDescriptor[] = [
+  { key: 'hdriIntensity', label: 'HDRI Intensity', min: 0, max: 3, step: 0.05, decimals: 2 },
+  {
+    key: 'sunIntensity',
+    label: 'Sun Intensity',
+    min: 0,
+    max: 12,
+    step: 0.2,
+    decimals: 1,
+    visibleWhen: (s) => s.enableSunLight,
+  },
+  {
+    key: 'sunAzimuthDeg',
+    label: 'Sun Azimuth',
+    min: -180,
+    max: 180,
+    step: 1,
+    suffix: '°',
+    visibleWhen: (s) => s.enableSunLight,
+  },
+  {
+    key: 'sunElevationDeg',
+    label: 'Sun Elevation',
+    min: 5,
+    max: 88,
+    step: 1,
+    suffix: '°',
+    visibleWhen: (s) => s.enableSunLight,
+  },
+  { key: 'exposureEv', label: 'Exposure (EV)', min: -3, max: 3, step: 0.05, decimals: 2 },
+];
+
+const QUALITY_TOGGLES: readonly ToggleDescriptor[] = [
+  { key: 'enableTaa', label: 'HDR Catmull-Rom TAA' },
+  { key: 'enableBloom', label: 'Physical HDR Bloom' },
+  { key: 'enableMultiScatterGgx', label: 'Multi-Scatter GGX' },
+  { key: 'enableDirectMis', label: 'Direct BSDF + HDRI MIS' },
+  { key: 'enableVirtualReproj', label: 'Specular Virtual Reprojection' },
+];
+
+const QUALITY_SLIDERS: readonly SliderDescriptor[] = [
+  { key: 'bloomStrength', label: 'Bloom Strength', min: 0, max: 0.2, step: 0.005, decimals: 3 },
+  { key: 'taaBlend', label: 'TAA History Blend', min: 0.5, max: 0.94, step: 0.02, decimals: 2 },
+];
+
+function toggle(key: BooleanSettingKey): void {
   store.patchSettings({ [key]: !store.settings[key] });
 }
 
-function setNumber(
-  key:
-    | 'maxTemporalM'
-    | 'spatialTaps'
-    | 'spatialRadiusPx'
-    | 'jacobianClamp'
-    | 'maxBounces'
-    | 'minReconnectRoughness'
-    | 'minReconnectDist'
-    | 'sunAzimuthDeg'
-    | 'sunElevationDeg'
-    | 'sunIntensity'
-    | 'hdriIntensity'
-    | 'exposureEv'
-    | 'bloomStrength'
-    | 'taaBlend',
-  event: Event
-): void {
+function setNumber(key: NumericSettingKey, event: Event): void {
   const val = Number((event.target as HTMLInputElement).value);
   store.patchSettings({ [key]: val });
+}
+
+function formatSliderValue(slider: SliderDescriptor): string {
+  const raw = store.settings[slider.key];
+  const formatted = slider.decimals !== undefined ? raw.toFixed(slider.decimals) : String(raw);
+  return slider.suffix ? `${formatted}${slider.suffix}` : formatted;
 }
 </script>
 
@@ -59,58 +147,13 @@ function setNumber(
     </div>
 
     <div class="toggle-grid">
-      <label class="toggle-row">
+      <label v-for="item in PIPELINE_TOGGLES" :key="item.key" class="toggle-row">
         <input
           type="checkbox"
-          :checked="store.settings.enableTemporalReuse"
-          @change="toggle('enableTemporalReuse')"
+          :checked="store.settings[item.key]"
+          @change="toggle(item.key)"
         />
-        <span>Temporal Hybrid Shift</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.enableSpatialReuse"
-          @change="toggle('enableSpatialReuse')"
-        />
-        <span>Spatial Hybrid Shift</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.enableVisibilityCheck"
-          @change="toggle('enableVisibilityCheck')"
-        />
-        <span>Reconnection Visibility Ray</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.enableDenoiser"
-          @change="toggle('enableDenoiser')"
-        />
-        <span>SVGF À-Trous Denoiser</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.referenceMode"
-          @change="toggle('referenceMode')"
-        />
-        <span>Ground-Truth Ref PT</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.animateOrb"
-          @change="toggle('animateOrb')"
-        />
-        <span>Animate Emissive Orb</span>
+        <span>{{ item.label }}</span>
       </label>
     </div>
 
@@ -137,108 +180,18 @@ function setNumber(
         </div>
       </div>
 
-      <div class="slider-row">
+      <div v-for="slider in PIPELINE_SLIDERS" :key="slider.key" class="slider-row">
         <div class="slider-label">
-          <span>Max Path Bounces</span>
-          <span>{{ store.settings.maxBounces }}</span>
+          <span>{{ slider.label }}</span>
+          <span>{{ formatSliderValue(slider) }}</span>
         </div>
         <input
           type="range"
-          min="1"
-          max="6"
-          step="1"
-          :value="store.settings.maxBounces"
-          @input="setNumber('maxBounces', $event)"
-        />
-      </div>
-
-      <div class="slider-row">
-        <div class="slider-label">
-          <span>Reconnect Roughness (&alpha;<sub>min</sub>)</span>
-          <span>{{ store.settings.minReconnectRoughness.toFixed(2) }}</span>
-        </div>
-        <input
-          type="range"
-          min="0.05"
-          max="0.50"
-          step="0.01"
-          :value="store.settings.minReconnectRoughness"
-          @input="setNumber('minReconnectRoughness', $event)"
-        />
-      </div>
-
-      <div class="slider-row">
-        <div class="slider-label">
-          <span>Min Reconnect Dist (m)</span>
-          <span>{{ store.settings.minReconnectDist.toFixed(2) }}</span>
-        </div>
-        <input
-          type="range"
-          min="0.01"
-          max="0.30"
-          step="0.01"
-          :value="store.settings.minReconnectDist"
-          @input="setNumber('minReconnectDist', $event)"
-        />
-      </div>
-
-      <div class="slider-row">
-        <div class="slider-label">
-          <span>Temporal M-Cap</span>
-          <span>{{ store.settings.maxTemporalM }}</span>
-        </div>
-        <input
-          type="range"
-          min="1"
-          max="40"
-          step="1"
-          :value="store.settings.maxTemporalM"
-          @input="setNumber('maxTemporalM', $event)"
-        />
-      </div>
-
-      <div class="slider-row">
-        <div class="slider-label">
-          <span>Spatial Taps (K)</span>
-          <span>{{ store.settings.spatialTaps }}</span>
-        </div>
-        <input
-          type="range"
-          min="1"
-          max="6"
-          step="1"
-          :value="store.settings.spatialTaps"
-          @input="setNumber('spatialTaps', $event)"
-        />
-      </div>
-
-      <div class="slider-row">
-        <div class="slider-label">
-          <span>Spatial Radius (px)</span>
-          <span>{{ store.settings.spatialRadiusPx }}</span>
-        </div>
-        <input
-          type="range"
-          min="6"
-          max="64"
-          step="2"
-          :value="store.settings.spatialRadiusPx"
-          @input="setNumber('spatialRadiusPx', $event)"
-        />
-      </div>
-
-      <div class="slider-row">
-        <div class="slider-label">
-          <span>Jacobian Clamp |J|</span>
-          <span>{{ store.settings.jacobianClamp.toFixed(1) }}</span>
-        </div>
-        <input
-          type="range"
-          min="2"
-          max="25"
-          step="0.5"
-          :value="store.settings.jacobianClamp"
-          @input="setNumber('jacobianClamp', $event)"
+          :min="slider.min"
+          :max="slider.max"
+          :step="slider.step"
+          :value="store.settings[slider.key]"
+          @input="setNumber(slider.key, $event)"
         />
       </div>
     </div>
@@ -248,102 +201,33 @@ function setNumber(
     <h3 class="section-title">Lighting &amp; Tone Mapping</h3>
 
     <div class="toggle-grid">
-      <label class="toggle-row">
+      <label v-for="item in LIGHTING_TOGGLES" :key="item.key" class="toggle-row">
         <input
           type="checkbox"
-          :checked="store.settings.enableSunLight"
-          @change="toggle('enableSunLight')"
+          :checked="store.settings[item.key]"
+          @change="toggle(item.key)"
         />
-        <span>Directional Sun</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.enableHdri"
-          @change="toggle('enableHdri')"
-        />
-        <span>HDRI Environment</span>
+        <span>{{ item.label }}</span>
       </label>
     </div>
 
     <div class="slider-group">
-      <div class="slider-row">
-        <div class="slider-label">
-          <span>HDRI Intensity</span>
-          <span>{{ store.settings.hdriIntensity.toFixed(2) }}</span>
-        </div>
-        <input
-          type="range"
-          min="0"
-          max="3"
-          step="0.05"
-          :value="store.settings.hdriIntensity"
-          @input="setNumber('hdriIntensity', $event)"
-        />
-      </div>
-
-      <template v-if="store.settings.enableSunLight">
-        <div class="slider-row">
+      <template v-for="slider in LIGHTING_SLIDERS" :key="slider.key">
+        <div v-if="!slider.visibleWhen || slider.visibleWhen(store.settings)" class="slider-row">
           <div class="slider-label">
-            <span>Sun Intensity</span>
-            <span>{{ store.settings.sunIntensity.toFixed(1) }}</span>
+            <span>{{ slider.label }}</span>
+            <span>{{ formatSliderValue(slider) }}</span>
           </div>
           <input
             type="range"
-            min="0"
-            max="12"
-            step="0.2"
-            :value="store.settings.sunIntensity"
-            @input="setNumber('sunIntensity', $event)"
-          />
-        </div>
-
-        <div class="slider-row">
-          <div class="slider-label">
-            <span>Sun Azimuth</span>
-            <span>{{ store.settings.sunAzimuthDeg }}&deg;</span>
-          </div>
-          <input
-            type="range"
-            min="-180"
-            max="180"
-            step="1"
-            :value="store.settings.sunAzimuthDeg"
-            @input="setNumber('sunAzimuthDeg', $event)"
-          />
-        </div>
-
-        <div class="slider-row">
-          <div class="slider-label">
-            <span>Sun Elevation</span>
-            <span>{{ store.settings.sunElevationDeg }}&deg;</span>
-          </div>
-          <input
-            type="range"
-            min="5"
-            max="88"
-            step="1"
-            :value="store.settings.sunElevationDeg"
-            @input="setNumber('sunElevationDeg', $event)"
+            :min="slider.min"
+            :max="slider.max"
+            :step="slider.step"
+            :value="store.settings[slider.key]"
+            @input="setNumber(slider.key, $event)"
           />
         </div>
       </template>
-
-      <div class="slider-row">
-        <div class="slider-label">
-          <span>Exposure (EV)</span>
-          <span>{{ store.settings.exposureEv.toFixed(2) }}</span>
-        </div>
-        <input
-          type="range"
-          min="-3"
-          max="3"
-          step="0.05"
-          :value="store.settings.exposureEv"
-          @input="setNumber('exposureEv', $event)"
-        />
-      </div>
 
       <div class="slider-row">
         <div class="slider-label">
@@ -373,80 +257,29 @@ function setNumber(
     <h3 class="section-title">Visual Quality &amp; Post-FX</h3>
 
     <div class="toggle-grid">
-      <label class="toggle-row">
+      <label v-for="item in QUALITY_TOGGLES" :key="item.key" class="toggle-row">
         <input
           type="checkbox"
-          :checked="store.settings.enableTaa"
-          @change="toggle('enableTaa')"
+          :checked="store.settings[item.key]"
+          @change="toggle(item.key)"
         />
-        <span>HDR Catmull-Rom TAA</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.enableBloom"
-          @change="toggle('enableBloom')"
-        />
-        <span>Physical HDR Bloom</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.enableMultiScatterGgx"
-          @change="toggle('enableMultiScatterGgx')"
-        />
-        <span>Multi-Scatter GGX</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.enableDirectMis"
-          @change="toggle('enableDirectMis')"
-        />
-        <span>Direct BSDF + HDRI MIS</span>
-      </label>
-
-      <label class="toggle-row">
-        <input
-          type="checkbox"
-          :checked="store.settings.enableVirtualReproj"
-          @change="toggle('enableVirtualReproj')"
-        />
-        <span>Specular Virtual Reprojection</span>
+        <span>{{ item.label }}</span>
       </label>
     </div>
 
     <div class="slider-group">
-      <div class="slider-row">
+      <div v-for="slider in QUALITY_SLIDERS" :key="slider.key" class="slider-row">
         <div class="slider-label">
-          <span>Bloom Strength</span>
-          <span>{{ store.settings.bloomStrength.toFixed(3) }}</span>
+          <span>{{ slider.label }}</span>
+          <span>{{ formatSliderValue(slider) }}</span>
         </div>
         <input
           type="range"
-          min="0"
-          max="0.20"
-          step="0.005"
-          :value="store.settings.bloomStrength"
-          @input="setNumber('bloomStrength', $event)"
-        />
-      </div>
-
-      <div class="slider-row">
-        <div class="slider-label">
-          <span>TAA History Blend</span>
-          <span>{{ store.settings.taaBlend.toFixed(2) }}</span>
-        </div>
-        <input
-          type="range"
-          min="0.50"
-          max="0.94"
-          step="0.02"
-          :value="store.settings.taaBlend"
-          @input="setNumber('taaBlend', $event)"
+          :min="slider.min"
+          :max="slider.max"
+          :step="slider.step"
+          :value="store.settings[slider.key]"
+          @input="setNumber(slider.key, $event)"
         />
       </div>
     </div>

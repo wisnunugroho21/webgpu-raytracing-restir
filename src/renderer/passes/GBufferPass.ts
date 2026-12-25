@@ -4,16 +4,9 @@ import type { SceneManager } from '../../scene/SceneManager';
 import gbufferWgsl from '../../shaders/raster/gbuffer.wgsl';
 import { PACKED_VERTEX_STRIDE_BYTES } from '../GpuStructs';
 import type { SharedLayouts } from '../SharedBindGroups';
+import type { BindGroupProvider } from './PassContracts';
 
-/**
- * Late-bound provider allowing every render pass to fetch current frame, scene,
- * and ping-pong G-Buffer bind groups without tight coupling to `PathTracerRenderer`.
- */
-export interface BindGroupProvider {
-  getFrameBindGroup(): GPUBindGroup;
-  getSceneBindGroup(): GPUBindGroup;
-  getGBufferBindGroup(pingPong: 0 | 1): GPUBindGroup;
-}
+export type { BindGroupProvider };
 
 /**
  * Pass 1 (Hardware Rasterization): resolves primary camera visibility into 4 MRTs

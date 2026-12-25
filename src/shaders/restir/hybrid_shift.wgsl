@@ -9,6 +9,83 @@
 #include "./pt_rng.wgsl"
 #include "./pt_classify.wgsl"
 
+struct DeterministicLightHit {
+    pos : vec3<f32>,
+    normal : vec3<f32>,
+    dir : vec3<f32>,
+    dist : f32,
+    radiance : vec3<f32>,
+    pdfSolid : f32,
+    valid : bool,
+};
+
+// Single source of truth for deterministic Vose Alias Table emissive sampling shared
+// between `pt_initial.wgsl` and `evalDeterministicNeeForReplay()` so Random Replay
+// paths stay 100% invertible with zero drift.
+fn sampleDeterministicEmissive(
+    shadePos : vec3<f32>,
+    initSeed : u32,
+    bounce : u32
+) -> DeterministicLightHit {
+    var out : DeterministicLightHit;
+    out.valid = false;
+    out.pos = vec3<f32>(0.0);
+    out.normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.dir = vec3<f32>(0.0, 1.0, 0.0);
+    out.dist = 0.0;
+    out.radiance = vec3<f32>(0.0);
+    out.pdfSolid = 0.0;
+
+    let count = frame.sceneCounts.x;
+    if (count == 0u) {
+        return out;
+    }
+
+    let uCol = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COL);
+    let uCoin = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COIN);
+    let col = min(count - 1u, u32(floor(uCol * f32(count))));
+    var tri = emissiveTris[col];
+    if (uCoin >= tri.radiance_prob.w) {
+        let aliasIdx = min(count - 1u, bitcast<u32>(tri.e2_alias.w));
+        tri = emissiveTris[aliasIdx];
+    }
+
+    let uTri = sampleBounceVec2(initSeed, bounce, RNG_DIM_NEE_TRI_U, RNG_DIM_NEE_TRI_V);
+    let su = sqrt(clamp(uTri.x, 0.0, 1.0));
+    let b0 = 1.0 - su;
+    let b1 = uTri.y * su;
+    let lightPos = tri.v0_area.xyz + tri.e1_pmf.xyz * b0 + tri.e2_alias.xyz * b1;
+
+    let toLight = lightPos - shadePos;
+    let distSq = dot(toLight, toLight);
+    if (distSq < 1e-6) {
+        return out;
+    }
+    let dist = sqrt(distSq);
+    let dir = toLight / dist;
+    let lightN = safeNormalize(cross(tri.e1_pmf.xyz, tri.e2_alias.xyz));
+    let cosLight = abs(dot(lightN, -dir));
+    if (cosLight < 1e-4) {
+        return out;
+    }
+
+    let area = max(tri.v0_area.w, 1e-6);
+    let pmf = max(tri.e1_pmf.w, 1e-7);
+    let pdfSolid = ((pmf / area) * distSq) / cosLight;
+    if (pdfSolid <= 1e-6) {
+        return out;
+    }
+
+    out.pos = lightPos;
+    out.normal = lightN;
+    out.dir = dir;
+    out.dist = dist;
+    out.radiance = tri.radiance_prob.xyz;
+    out.pdfSolid = pdfSolid;
+    out.valid = true;
+    return out;
+}
+
 // Deterministically evaluates NEE at a replayed glossy vertex when `rcType == RC_TYPE_PURE_REPLAY`
 // using the exact same dimension-strided random floats used in `pt_initial.wgsl`.
 fn evalDeterministicNeeForReplay(
@@ -25,40 +102,12 @@ fn evalDeterministicNeeForReplay(
     var total = vec3<f32>(0.0);
     let rayOrig = offsetRayOrigin(pos, geoN);
 
-    if (frame.sceneCounts.x > 0u) {
-        let count = frame.sceneCounts.x;
-        let uCol = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COL);
-        let uCoin = sampleBounceRand(initSeed, bounce, RNG_DIM_NEE_COIN);
-        let col = min(count - 1u, u32(floor(uCol * f32(count))));
-        var tri = emissiveTris[col];
-        if (uCoin >= tri.radiance_prob.w) {
-            let aliasIdx = min(count - 1u, bitcast<u32>(tri.e2_alias.w));
-            tri = emissiveTris[aliasIdx];
-        }
-
-        let uTri = sampleBounceVec2(initSeed, bounce, RNG_DIM_NEE_TRI_U, RNG_DIM_NEE_TRI_V);
-        let su = sqrt(clamp(uTri.x, 0.0, 1.0));
-        let b0 = 1.0 - su;
-        let b1 = uTri.y * su;
-        let lightPos = tri.v0_area.xyz + tri.e1_pmf.xyz * b0 + tri.e2_alias.xyz * b1;
-
-        let toLight = lightPos - pos;
-        let distSq = dot(toLight, toLight);
-        if (distSq > 1e-6) {
-            let dist = sqrt(distSq);
-            let dir = toLight / dist;
-            let NdotL = dot(shadeN, dir);
-            let lightN = safeNormalize(cross(tri.e1_pmf.xyz, tri.e2_alias.xyz));
-            let cosLight = abs(dot(lightN, -dir));
-            if (NdotL > 1e-4 && cosLight > 1e-4) {
-                let area = max(tri.v0_area.w, 1e-6);
-                let pmf = max(tri.e1_pmf.w, 1e-7);
-                let pdfSolid = ((pmf / area) * distSq) / cosLight;
-                if (pdfSolid > 1e-6 && !traceAnyHitShadow(rayOrig, dir, dist - 2e-3)) {
-                    let fr = evalBsdf(shadeN, V, dir, albedo, metallic, roughness);
-                    total += (fr * tri.radiance_prob.xyz * NdotL) / pdfSolid;
-                }
-            }
+    let emLight = sampleDeterministicEmissive(pos, initSeed, bounce);
+    if (emLight.valid) {
+        let NdotL = dot(shadeN, emLight.dir);
+        if (NdotL > 1e-4 && !traceAnyHitShadow(rayOrig, emLight.dir, emLight.dist - 2e-3)) {
+            let fr = evalBsdf(shadeN, V, emLight.dir, albedo, metallic, roughness);
+            total += (fr * emLight.radiance * NdotL) / emLight.pdfSolid;
         }
     }
 

@@ -7,14 +7,7 @@
 
 #include "./hybrid_shift.wgsl"
 #include "./pt_mis.wgsl"
-
-@group(2) @binding(0) var gbNormalRoughDepth : texture_2d<f32>;
-@group(2) @binding(1) var gbAlbedoMetallic : texture_2d<f32>;
-@group(2) @binding(2) var gbMotionMeta : texture_2d<f32>;
-@group(2) @binding(3) var gbEmissive : texture_2d<f32>;
-@group(2) @binding(4) var gbDepth : texture_depth_2d;
-@group(2) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
-@group(2) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
+#include "../common/gbuffer_group2.wgsl"
 
 @group(3) @binding(0) var<storage, read> prevTemporalReservoirs : array<PathReservoir>;
 @group(3) @binding(1) var<storage, read_write> currTemporalReservoirs : array<PathReservoir>;

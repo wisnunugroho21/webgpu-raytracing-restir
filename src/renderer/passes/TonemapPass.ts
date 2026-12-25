@@ -6,12 +6,12 @@ import type {
 import type { PipelineCache } from '../../core/PipelineCache';
 import compositeWgsl from '../../shaders/raster/composite.wgsl';
 import type { SharedLayouts } from '../SharedBindGroups';
-import type { BindGroupProvider } from './GBufferPass';
+import type { BindGroupProvider } from './PassContracts';
 
 /**
- * Pass 7 (Final Composite & Tone Mapping): draws a single fullscreen triangle that
- * remodulates denoised irradiance by G-Buffer albedo/metallic, adds emissive radiance,
- * applies AgX or ACES Filmic tone mapping + gamma, or outputs any of the 9 debug views.
+ * Pass 9 (Final Composite & Tone Mapping): draws a single fullscreen triangle that
+ * blends HDR TAA output with physical 5-mip bloom, applies AgX or ACES Filmic tone
+ * mapping + 1-LSB triangular IGN dithering, or outputs any of the 9 debug views.
  */
 export class TonemapPass implements RenderPassNode {
   public readonly name = '9. Composite & Tonemap';

@@ -4,20 +4,8 @@
 // and hardware `f16` (`half`/`half3`) specialization when supported.
 // ============================================================================
 
-#include "../common/types.wgsl"
+#include "../common/gbuffer_group1.wgsl"
 #include "../common/math.wgsl"
-
-@group(0) @binding(0) var<uniform> frame : FrameUniforms;
-@group(0) @binding(1) var linearSampler : sampler;
-@group(0) @binding(2) var nearestSampler : sampler;
-
-@group(1) @binding(0) var gbNormalRoughDepth : texture_2d<f32>;
-@group(1) @binding(1) var gbAlbedoMetallic : texture_2d<f32>;
-@group(1) @binding(2) var gbMotionMeta : texture_2d<f32>;
-@group(1) @binding(3) var gbEmissive : texture_2d<f32>;
-@group(1) @binding(4) var gbDepth : texture_depth_2d;
-@group(1) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
-@group(1) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
 @group(2) @binding(0) var currHdrTex : texture_2d<f32>;
 @group(2) @binding(1) var prevTaaTex : texture_2d<f32>;
@@ -39,6 +27,8 @@ fn yCoCgToRgb(ycc : vec3<f32>) -> vec3<f32> {
     return max(vec3<f32>(t + ycc.y, ycc.x + ycc.z, t - ycc.y), vec3<f32>(0.0));
 }
 
+// Reversible Reinhard-style Karis tone compression suppresses high-energy specular
+// fireflies from dominating the 3x3 YCoCg variance clamp box during TAA history blending.
 fn karisCompress(c : vec3<f32>) -> vec3<f32> {
     return c / (1.0 + luminance(c));
 }
@@ -117,6 +107,7 @@ fn main(
     }
 
     // Read 3x3 neighborhood directly from on-chip shared memory (zero extra texture loads!)
+    // and select the closest-depth velocity (motion dilation) to prevent silhouette ghosting.
     let cx = i32(lid.x) + 1;
     let cy = i32(lid.y) + 1;
     var bestCoord = coord;

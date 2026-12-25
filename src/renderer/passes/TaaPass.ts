@@ -6,7 +6,7 @@ import type {
 import type { PipelineCache } from '../../core/PipelineCache';
 import taaResolveWgsl from '../../shaders/post/taa_resolve.wgsl';
 import type { SharedLayouts } from '../SharedBindGroups';
-import type { BindGroupProvider } from './GBufferPass';
+import type { BindGroupProvider } from './PassContracts';
 
 /**
  * Pass 7 (HDR Temporal Anti-Aliasing):
@@ -31,6 +31,7 @@ export class TaaPass implements RenderPassNode {
     this.bindings = bindings;
   }
 
+  /** Compiles the `shader-f16`-specialized Catmull-Rom TAA compute pipeline. */
   public static async create(
     device: GPUDevice,
     cache: PipelineCache,
@@ -73,6 +74,7 @@ export class TaaPass implements RenderPassNode {
     return new TaaPass(pipeline, passLayout, bindings);
   }
 
+  /** Resolves `hdrResolvedTex` against `taaHistoryTex[prev]` into `taaHistoryTex[curr]`. */
   public execute(ctx: FramePassContext): void {
     const r = ctx.resources;
     if (this.cachedResourcesRef !== r || !this.cachedGroups) {

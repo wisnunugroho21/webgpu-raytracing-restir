@@ -6,7 +6,7 @@ import type {
 import type { PipelineCache } from '../../core/PipelineCache';
 import ptTemporalWgsl from '../../shaders/restir/pt_temporal.wgsl';
 import type { SharedLayouts } from '../SharedBindGroups';
-import type { BindGroupProvider } from './GBufferPass';
+import type { BindGroupProvider } from './PassContracts';
 
 /**
  * Pass 4 (ReSTIR PT Temporal Hybrid Shift Reuse — In-Place 2-Buffer Merge):

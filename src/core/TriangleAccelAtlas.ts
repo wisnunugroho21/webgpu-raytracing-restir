@@ -22,6 +22,10 @@ interface FreeTriRange {
  * `(v0.xyz, isFlatShaded, e1.xyz, 0, e2.xyz, 0)` records so WGSL BVH leaf
  * traversal avoids scattered `indices[]` + `vertices[]` fetches and skips
  * redundant `shadowTerminatorFix` math on flat-shaded faces.
+ *
+ * @param packedVertices - 48-byte-strided `PackedVertex` float buffer.
+ * @param reorderedIndices - Triangle index buffer ordered by `buildBlas()` leaves.
+ * @returns Flat `Float32Array` of `triCount * 12` floats ready for `allocateAndUpload()`.
  */
 export function packTrianglesForAccel(
   packedVertices: Float32Array,
@@ -59,6 +63,8 @@ export function packTrianglesForAccel(
     const n2y = packedVertices[base2 + 5] ?? 1;
     const n2z = packedVertices[base2 + 6] ?? 0;
 
+    // Flat triangles have identical vertex normals; flag them so `evaluateHitSurface`
+    // can skip 3 redundant objectToWorld matrix multiplies for shadow-terminator smoothing.
     const d01 = n0x * n1x + n0y * n1y + n0z * n1z;
     const d02 = n0x * n2x + n0y * n2y + n0z * n2z;
     const isFlatShaded = d01 > 0.9998 && d02 > 0.9998 ? 1.0 : 0.0;
@@ -116,6 +122,15 @@ export class TriangleAccelAtlas {
     return this.capacityRows * TRI_ACCEL_TEX_WIDTH * 16;
   }
 
+  /**
+   * Allocates a contiguous triangle range in the atlas (reusing freed holes when
+   * possible), grows the backing `rgba32float` texture if needed, and uploads
+   * the pre-packed `(v0, e1, e2)` texels row-by-row.
+   *
+   * @param packedTris - Flat float buffer produced by `packTrianglesForAccel()`.
+   * @param triCount - Number of triangles to store.
+   * @returns Allocated slice whose `offsetTriangles` is written to `InstanceDescriptor.triAccelOffset`.
+   */
   public allocateAndUpload(packedTris: Float32Array, triCount: number): TriAccelSlice {
     if (triCount <= 0) {
       return { offsetTriangles: 0, triCount: 0 };
@@ -127,6 +142,10 @@ export class TriangleAccelAtlas {
     return { offsetTriangles, triCount };
   }
 
+  /**
+   * Returns a previously allocated triangle range to the coalescing free list so
+   * unloading dynamic `.glb` models does not leak atlas rows.
+   */
   public free(slice: TriAccelSlice): void {
     if (slice.triCount <= 0) {
       return;
@@ -134,6 +153,7 @@ export class TriangleAccelAtlas {
     this.freeList.push({ offset: slice.offsetTriangles, count: slice.triCount });
     this.freeList.sort((a, b) => a.offset - b.offset);
 
+    // Coalesce adjacent freed spans to prevent fragmentation across repeated imports
     const merged: FreeTriRange[] = [];
     for (const r of this.freeList) {
       const prev = merged[merged.length - 1];
@@ -146,6 +166,7 @@ export class TriangleAccelAtlas {
     this.freeList = merged;
   }
 
+  /** Releases the backing GPU texture during engine teardown. */
   public destroy(): void {
     this.texture.destroy();
   }
@@ -169,6 +190,8 @@ export class TriangleAccelAtlas {
     return offset;
   }
 
+  // Doubles atlas row capacity on the GPU via `copyTextureToTexture` and bumps `version`
+  // so `SceneManager.gpuResourceVersionKey` triggers a `@group(1)` bind-group rebuild.
   private ensureCapacity(requiredTris: number): void {
     const requiredRows = Math.ceil(requiredTris / TRI_ACCEL_TRIS_PER_ROW);
     if (requiredRows <= this.capacityRows) {

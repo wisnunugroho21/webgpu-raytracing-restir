@@ -1,6 +1,5 @@
 import type {
   FramePassContext,
-  RenderPassNode,
   ViewportResources,
 } from '../../core/FrameGraph';
 import type { PipelineCache } from '../../core/PipelineCache';
@@ -8,16 +7,13 @@ import ptSpatialClassifyWgsl from '../../shaders/restir/pt_spatial_classify.wgsl
 import ptSpatialFastWgsl from '../../shaders/restir/pt_spatial_fast.wgsl';
 import ptSpatialHeavyWgsl from '../../shaders/restir/pt_spatial_heavy.wgsl';
 import type { SharedLayouts } from '../SharedBindGroups';
-import type { BindGroupProvider } from './GBufferPass';
+import type {
+  BindGroupProvider,
+  DisposableRenderPassNode,
+  SpatialReuseConfigProvider,
+} from './PassContracts';
 
-/**
- * Dynamic spatial-reuse tuning knobs queried from `PathTracerRenderer` each frame.
- */
-export interface SpatialReuseConfigProvider {
-  getSpatialPassCount(): 1 | 2;
-  getSpatialRadiusPx(): number;
-  getSpatialTapCount(): number;
-}
+export type { SpatialReuseConfigProvider };
 
 interface SpatialIterBindGroups {
   readonly classify: GPUBindGroup;
@@ -32,7 +28,7 @@ interface SpatialIterBindGroups {
  * strictly at `<= 8` storage buffers per shader stage), then dispatches both via
  * `dispatchWorkgroupsIndirect` to eliminate SIMD warp divergence losslessly.
  */
-export class RestirPtSpatialPass implements RenderPassNode {
+export class RestirPtSpatialPass implements DisposableRenderPassNode {
   public readonly name = '5. ReSTIR PT Spatial';
   private readonly resetPipeline: GPUComputePipeline;
   private readonly classifyPipeline: GPUComputePipeline;
@@ -76,6 +72,10 @@ export class RestirPtSpatialPass implements RenderPassNode {
     this.iterUniformBuffers = iterUniformBuffers;
   }
 
+  /**
+   * Compiles the 5 wavefront spatial pipelines (`resetArgs`, `classifyMain`,
+   * `finalizeArgs`, low-VGPR `fastK2`, and compacted `heavy` replay) in parallel.
+   */
   public static async create(
     device: GPUDevice,
     cache: PipelineCache,
@@ -251,6 +251,10 @@ export class RestirPtSpatialPass implements RenderPassNode {
     );
   }
 
+  /**
+   * Executes 1 or 2 ping-pong spatial reuse iterations inside a single profiled
+   * compute pass, using `dispatchWorkgroupsIndirect` on both coherent queues.
+   */
   public execute(ctx: FramePassContext): void {
     const r = ctx.resources;
     if (
@@ -356,6 +360,7 @@ export class RestirPtSpatialPass implements RenderPassNode {
     pass.end();
   }
 
+  /** Releases the per-iteration spatial parameter uniform buffers. */
   public destroy(): void {
     this.iterUniformBuffers[0].destroy();
     this.iterUniformBuffers[1].destroy();

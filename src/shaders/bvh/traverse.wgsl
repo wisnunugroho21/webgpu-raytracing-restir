@@ -7,9 +7,13 @@
 #include "../common/pbr.wgsl"
 #include "./intersect.wgsl"
 
+// Bit 31 tags deferred TLAS leaf instance slots pushed onto the unified stack so one
+// `array<u32, 24>` serves both TLAS and BLAS without allocating two separate private stacks.
 const BVH_STACK_SIZE : u32 = 24u;
 const TLAS_LEAF_TAG : u32 = 0x80000000u;
 
+// Reciprocal ray direction with tiny signed clamp to avoid IEEE-754 div-by-zero NaNs
+// when a ray travels strictly parallel to a world or object-space AABB slab axis.
 fn safeInvDir(d : vec3<f32>) -> vec3<f32> {
     let sx = select(d.x, select(-1e-8, 1e-8, d.x >= 0.0), abs(d.x) < 1e-8);
     let sy = select(d.y, select(-1e-8, 1e-8, d.y >= 0.0), abs(d.y) < 1e-8);
@@ -214,6 +218,8 @@ fn traceClosestHit(worldOrigin : vec3<f32>, worldDir : vec3<f32>, tMax : f32) ->
             if (sp == 0u) {
                 break;
             }
+            // Leaving a BLAS subtree: once `sp` returns to `blasStackFloor`, all pushed
+            // BLAS nodes for this instance are exhausted so we restore the world-space ray.
             if (inBlas && sp == blasStackFloor) {
                 inBlas = false;
                 rayOrig = worldOrigin;
@@ -364,6 +370,8 @@ fn traceAnyHitShadow(worldOrigin : vec3<f32>, worldDir : vec3<f32>, maxDist : f3
             if (sp == 0u) {
                 break;
             }
+            // Leaving a BLAS subtree: once `sp` returns to `blasStackFloor`, all pushed
+            // BLAS nodes for this instance are exhausted so we restore the world-space ray.
             if (inBlas && sp == blasStackFloor) {
                 inBlas = false;
                 rayOrig = worldOrigin;

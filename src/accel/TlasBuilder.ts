@@ -41,6 +41,9 @@ interface TlasChildSlot {
  * over active scene instance AABBs. Each leaf instance is inlined directly into
  * its parent's child slot (`count = 1`, `indexOrSlot = instanceSlot`), cutting
  * TLAS node fetches in half and matching `BlasBuilder`'s unified `BvhNode` format.
+ *
+ * @param instances - Visible scene primitive instances and their world-space AABBs.
+ * @returns Packed 64-byte TLAS node buffer ready to write into `[0..MAX_TLAS_NODES)`.
  */
 export function buildTlas(instances: readonly TlasInstanceInput[]): TlasBuildResult {
   const count = instances.length;
