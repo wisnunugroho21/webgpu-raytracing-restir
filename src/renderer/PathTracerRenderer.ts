@@ -1,5 +1,10 @@
 import { FrameGraph, type ViewportResources } from '../core/FrameGraph';
-import { GpuContext, type GpuCapabilities } from '../core/GpuContext';
+import {
+  GpuContext,
+  type GpuAdapterOption,
+  type GpuAdapterPreference,
+  type GpuCapabilities,
+} from '../core/GpuContext';
 import { GpuProfiler, type PassTimingSample } from '../core/GpuProfiler';
 import { PipelineCache } from '../core/PipelineCache';
 import {
@@ -140,6 +145,7 @@ export class PathTracerRenderer
 {
   public readonly camera = new Camera();
   public readonly capabilities: GpuCapabilities;
+  public readonly activeAdapter: GpuAdapterOption;
 
   private readonly gpu: GpuContext;
   private readonly cache: PipelineCache;
@@ -194,6 +200,7 @@ export class PathTracerRenderer
     this.canvas = canvas;
     this.gpu = gpu;
     this.capabilities = gpu.capabilities;
+    this.activeAdapter = gpu.adapterInfo;
     this.cache = cache;
     this.profiler = profiler;
     this.frameGraph = frameGraph;
@@ -211,10 +218,12 @@ export class PathTracerRenderer
 
   public static async create(
     canvas: HTMLCanvasElement,
-    callbacks: RendererCallbacks = {}
+    callbacks: RendererCallbacks = {},
+    adapterPreference: GpuAdapterPreference = 'high-performance'
   ): Promise<PathTracerRenderer> {
     const gpu = await GpuContext.create({
       canvas,
+      adapterPreference,
       onError: callbacks.onError,
       onDeviceLost: callbacks.onError,
     });

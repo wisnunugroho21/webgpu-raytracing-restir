@@ -1,5 +1,10 @@
 import { defineStore } from 'pinia';
 import { computed, readonly, ref } from 'vue';
+import type {
+  GpuAdapterOption,
+  GpuAdapterPreference,
+  GpuCapabilities,
+} from '../../core/GpuContext';
 import {
   DEFAULT_RENDERER_SETTINGS,
   type RendererSettings,
@@ -9,6 +14,25 @@ import type {
   SceneInstanceSummary,
   SceneModelSummary,
 } from '../../scene/SceneManager';
+
+const GPU_PREF_STORAGE_KEY = 'restir-gi:gpu-preference';
+
+function loadStoredGpuPreference(): GpuAdapterPreference {
+  try {
+    const saved = localStorage.getItem(GPU_PREF_STORAGE_KEY);
+    if (
+      saved === 'high-performance' ||
+      saved === 'low-power' ||
+      saved === 'fallback' ||
+      saved === 'default'
+    ) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access errors in restricted/sandboxed contexts
+  }
+  return 'high-performance';
+}
 
 const INITIAL_TELEMETRY: RendererTelemetry = {
   fps: 0,
@@ -39,8 +63,14 @@ export const useRendererStore = defineStore('renderer', () => {
   const telemetry = ref<RendererTelemetry>(INITIAL_TELEMETRY);
   const isReady = ref(false);
   const isLoadingAssets = ref(false);
+  const isSwitchingGpu = ref(false);
   const statusMessage = ref('Initializing WebGPU ReSTIR GI engine...');
   const errorMessage = ref<string | null>(null);
+
+  const selectedGpuPreference = ref<GpuAdapterPreference>(loadStoredGpuPreference());
+  const availableGpus = ref<readonly GpuAdapterOption[]>([]);
+  const activeGpu = ref<GpuAdapterOption | null>(null);
+  const activeCapabilities = ref<GpuCapabilities | null>(null);
 
   const selectedInstance = computed<SceneInstanceSummary | null>(() => {
     if (!selectedInstanceId.value) {
@@ -106,6 +136,35 @@ export const useRendererStore = defineStore('renderer', () => {
     errorMessage.value = message;
   }
 
+  /** Persists the chosen WebGPU adapter preference to localStorage and reactive state. */
+  function setGpuPreference(preference: GpuAdapterPreference): void {
+    selectedGpuPreference.value = preference;
+    try {
+      localStorage.setItem(GPU_PREF_STORAGE_KEY, preference);
+    } catch {
+      // Ignore storage quota/privacy errors
+    }
+  }
+
+  function setAvailableGpus(gpus: readonly GpuAdapterOption[]): void {
+    availableGpus.value = [...gpus];
+  }
+
+  function setActiveGpu(
+    adapter: GpuAdapterOption | null,
+    capabilities: GpuCapabilities | null
+  ): void {
+    activeGpu.value = adapter;
+    activeCapabilities.value = capabilities;
+  }
+
+  function setSwitchingGpu(switching: boolean, message = ''): void {
+    isSwitchingGpu.value = switching;
+    if (message) {
+      statusMessage.value = message;
+    }
+  }
+
   return {
     settings: readonly(settings),
     models: readonly(models),
@@ -115,8 +174,13 @@ export const useRendererStore = defineStore('renderer', () => {
     telemetry: readonly(telemetry),
     isReady: readonly(isReady),
     isLoadingAssets: readonly(isLoadingAssets),
+    isSwitchingGpu: readonly(isSwitchingGpu),
     statusMessage: readonly(statusMessage),
     errorMessage: readonly(errorMessage),
+    selectedGpuPreference: readonly(selectedGpuPreference),
+    availableGpus: readonly(availableGpus),
+    activeGpu: readonly(activeGpu),
+    activeCapabilities: readonly(activeCapabilities),
     patchSettings,
     resetSettings,
     setSceneSnapshot,
@@ -125,5 +189,9 @@ export const useRendererStore = defineStore('renderer', () => {
     setReady,
     setLoadingAssets,
     setError,
+    setGpuPreference,
+    setAvailableGpus,
+    setActiveGpu,
+    setSwitchingGpu,
   };
 });

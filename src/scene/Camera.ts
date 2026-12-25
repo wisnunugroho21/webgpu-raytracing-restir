@@ -1,6 +1,16 @@
 import { mat4, vec3 } from 'wgpu-matrix';
 
 /**
+ * Serializable camera pose used to preserve the user's viewpoint across live GPU switches.
+ */
+export interface CameraState {
+  readonly target: readonly [number, number, number];
+  readonly yaw: number;
+  readonly pitch: number;
+  readonly distance: number;
+}
+
+/**
  * Immutable per-frame camera matrices uploaded into `FrameUniforms`.
  * Keeping unjittered current and previous `ViewProj` matrices separate from the
  * jittered primary projection guarantees zero sub-pixel jitter bleed into motion vectors.
@@ -110,6 +120,26 @@ export class Camera {
     this.yaw = 0;
     this.pitch = 0.06;
     this.distance = 4.4;
+    this.dirty = true;
+  }
+
+  /** Captures the current orbit pose so it can be restored after a live GPU switch. */
+  public getState(): CameraState {
+    return {
+      target: [this.target[0] ?? 0, this.target[1] ?? 1, this.target[2] ?? 0],
+      yaw: this.yaw,
+      pitch: this.pitch,
+      distance: this.distance,
+    };
+  }
+
+  /** Restores a previously captured camera pose and resets motion history cleanly. */
+  public restoreState(state: CameraState): void {
+    this.target = vec3.create(state.target[0], state.target[1], state.target[2]);
+    this.yaw = state.yaw;
+    this.pitch = state.pitch;
+    this.distance = state.distance;
+    this.hasPrevMatrix = false;
     this.dirty = true;
   }
 

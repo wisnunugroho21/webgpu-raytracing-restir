@@ -1,4 +1,29 @@
 /**
+ * User-selectable WebGPU adapter preference mapped to `GPURequestAdapterOptions`.
+ * Standard WebGPU restricts raw hardware enumeration for privacy, so adapter
+ * selection is expressed via power preference or software fallback profiles.
+ */
+export type GpuAdapterPreference =
+  | 'high-performance'
+  | 'low-power'
+  | 'fallback'
+  | 'default';
+
+/**
+ * Human-readable metadata for a discovered WebGPU adapter profile.
+ */
+export interface GpuAdapterOption {
+  readonly preference: GpuAdapterPreference;
+  readonly label: string;
+  readonly vendor: string;
+  readonly architecture: string;
+  readonly device: string;
+  readonly description: string;
+  readonly isFallbackAdapter: boolean;
+  readonly available: boolean;
+}
+
+/**
  * Negotiated WebGPU feature flags and hardware buffer/texture limits
  * discovered during device initialization.
  */
@@ -18,8 +43,151 @@ export interface GpuCapabilities {
  */
 export interface GpuContextOptions {
   readonly canvas: HTMLCanvasElement;
+  readonly adapterPreference?: GpuAdapterPreference;
   readonly onError?: (message: string) => void;
   readonly onDeviceLost?: (reason: string) => void;
+}
+
+const PREFERENCE_LABELS: Record<GpuAdapterPreference, string> = {
+  'high-performance': 'High-Performance (Discrete GPU)',
+  'low-power': 'Low-Power (Integrated GPU)',
+  fallback: 'Software Fallback (CPU)',
+  default: 'Browser Default GPU',
+};
+
+/**
+ * Translates a UI GPU preference into standard WebGPU `GPURequestAdapterOptions`.
+ *
+ * @param preference - Selected adapter profile.
+ * @returns Options object passed directly to `navigator.gpu.requestAdapter()`.
+ */
+export function buildAdapterRequestOptions(
+  preference: GpuAdapterPreference
+): GPURequestAdapterOptions {
+  switch (preference) {
+    case 'high-performance':
+      return { powerPreference: 'high-performance', forceFallbackAdapter: false };
+    case 'low-power':
+      return { powerPreference: 'low-power', forceFallbackAdapter: false };
+    case 'fallback':
+      return { forceFallbackAdapter: true };
+    case 'default':
+      return {};
+  }
+}
+
+/**
+ * Formats a concise, human-readable GPU name from `GPUAdapterInfo`, degrading
+ * cleanly when browsers redact hardware strings for anti-fingerprinting privacy.
+ */
+export function formatAdapterDisplayName(
+  info: Partial<GPUAdapterInfo> | undefined,
+  preference: GpuAdapterPreference
+): string {
+  const description = info?.description?.trim() ?? '';
+  const vendor = info?.vendor?.trim() ?? '';
+  const architecture = info?.architecture?.trim() ?? '';
+  const device = info?.device?.trim() ?? '';
+
+  const baseName =
+    description ||
+    [vendor, architecture || device].filter(Boolean).join(' ') ||
+    vendor ||
+    '';
+
+  const profileTag =
+    preference === 'high-performance'
+      ? 'High Performance'
+      : preference === 'low-power'
+        ? 'Low Power'
+        : preference === 'fallback'
+          ? 'Software Fallback'
+          : 'Default';
+
+  if (baseName) {
+    return `${baseName} (${profileTag})`;
+  }
+  return PREFERENCE_LABELS[preference];
+}
+
+function readAdapterOption(
+  adapter: GPUAdapter,
+  preference: GpuAdapterPreference
+): GpuAdapterOption {
+  const info = adapter.info;
+  return {
+    preference,
+    label: formatAdapterDisplayName(info, preference),
+    vendor: info?.vendor ?? '',
+    architecture: info?.architecture ?? '',
+    device: info?.device ?? '',
+    description: info?.description ?? '',
+    isFallbackAdapter: Boolean(info?.isFallbackAdapter),
+    available: true,
+  };
+}
+
+/**
+ * Probes all standard WebGPU adapter profiles (`high-performance`, `low-power`,
+ * `default`, and `fallback`) in parallel and returns selectable GPU options
+ * enriched with detected `GPUAdapterInfo` metadata.
+ */
+export async function discoverAvailableGpus(): Promise<readonly GpuAdapterOption[]> {
+  const profiles: readonly GpuAdapterPreference[] = [
+    'high-performance',
+    'low-power',
+    'default',
+    'fallback',
+  ];
+
+  if (typeof navigator === 'undefined' || !navigator.gpu) {
+    return profiles.map((preference) => ({
+      preference,
+      label: PREFERENCE_LABELS[preference],
+      vendor: '',
+      architecture: '',
+      device: '',
+      description: '',
+      isFallbackAdapter: preference === 'fallback',
+      available: false,
+    }));
+  }
+
+  const results = await Promise.all(
+    profiles.map(async (preference): Promise<GpuAdapterOption> => {
+      try {
+        const adapter = await navigator.gpu.requestAdapter(
+          buildAdapterRequestOptions(preference)
+        );
+        if (!adapter) {
+          return {
+            preference,
+            label: `${PREFERENCE_LABELS[preference]} (Unavailable)`,
+            vendor: '',
+            architecture: '',
+            device: '',
+            description: '',
+            isFallbackAdapter: preference === 'fallback',
+            available: false,
+          };
+        }
+        return readAdapterOption(adapter, preference);
+      } catch {
+        return {
+          preference,
+          label: `${PREFERENCE_LABELS[preference]} (Unavailable)`,
+          vendor: '',
+          architecture: '',
+          device: '',
+          description: '',
+          isFallbackAdapter: preference === 'fallback',
+          available: false,
+        };
+      }
+    })
+  );
+
+  return results;
 }
 
 /**
@@ -40,6 +208,7 @@ const REQUESTED_OPTIONAL_FEATURES: readonly GPUFeatureName[] = [
  */
 export class GpuContext {
   public readonly adapter: GPUAdapter;
+  public readonly adapterInfo: GpuAdapterOption;
   public readonly device: GPUDevice;
   public readonly context: GPUCanvasContext;
   public readonly presentationFormat: GPUTextureFormat;
@@ -47,12 +216,14 @@ export class GpuContext {
 
   private constructor(
     adapter: GPUAdapter,
+    adapterInfo: GpuAdapterOption,
     device: GPUDevice,
     context: GPUCanvasContext,
     presentationFormat: GPUTextureFormat,
     capabilities: GpuCapabilities
   ) {
     this.adapter = adapter;
+    this.adapterInfo = adapterInfo;
     this.device = device;
     this.context = context;
     this.presentationFormat = presentationFormat;
@@ -74,13 +245,18 @@ export class GpuContext {
       );
     }
 
-    const adapter = await navigator.gpu.requestAdapter({
-      powerPreference: 'high-performance',
-    });
+    const preference = options.adapterPreference ?? 'high-performance';
+    const adapter = await navigator.gpu.requestAdapter(
+      buildAdapterRequestOptions(preference)
+    );
 
     if (!adapter) {
-      throw new Error('Failed to acquire a high-performance WebGPU adapter.');
+      throw new Error(
+        `Failed to acquire a WebGPU adapter for profile "${PREFERENCE_LABELS[preference]}".`
+      );
     }
+
+    const adapterInfo = readAdapterOption(adapter, preference);
 
     const requiredFeatures: GPUFeatureName[] = [];
     for (const feature of REQUESTED_OPTIONAL_FEATURES) {
@@ -154,13 +330,22 @@ export class GpuContext {
       maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage,
     };
 
-    return new GpuContext(adapter, device, context, presentationFormat, capabilities);
+    return new GpuContext(
+      adapter,
+      adapterInfo,
+      device,
+      context,
+      presentationFormat,
+      capabilities
+    );
   }
 
   /**
-   * Releases the logical WebGPU device and all GPU resources associated with it.
+   * Unconfigures the swapchain context before destroying the logical WebGPU
+   * device so a newly selected GPU can cleanly take over the same `<canvas>`.
    */
   public destroy(): void {
+    this.context.unconfigure();
     this.device.destroy();
   }
 }

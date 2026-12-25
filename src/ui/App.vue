@@ -5,6 +5,7 @@
  */
 import { ref } from 'vue';
 import DebugModeSelector from './components/DebugModeSelector.vue';
+import GpuSelector from './components/GpuSelector.vue';
 import ProfilerPanel from './components/ProfilerPanel.vue';
 import RestirControls from './components/RestirControls.vue';
 import SceneOutliner from './components/SceneOutliner.vue';
@@ -20,6 +21,8 @@ const sidebarOpen = ref(true);
 const {
   renderer,
   initialize,
+  refreshGpuList,
+  selectGpu,
   importFiles,
   importSampleModel,
   resetCornellScene,
@@ -52,6 +55,9 @@ function handleCanvasReady(canvas: HTMLCanvasElement): void {
           {{ store.telemetry.fps }} FPS &middot;
           {{ store.telemetry.stats.totalTriangles.toLocaleString() }} tris &middot;
           {{ store.settings.referenceMode ? 'Reference PT' : '1 spp ReSTIR GI' }}
+        </div>
+        <div v-if="store.activeGpu" class="brand-gpu">
+          GPU: {{ store.activeGpu.label }}
         </div>
       </div>
 
@@ -89,6 +95,11 @@ function handleCanvasReady(canvas: HTMLCanvasElement): void {
       </nav>
 
       <div class="sidebar-scroll">
+        <GpuSelector
+          @select-gpu="selectGpu"
+          @refresh-gpus="refreshGpuList"
+        />
+
         <DebugModeSelector />
 
         <RestirControls v-if="activeTab === 'restir'" />

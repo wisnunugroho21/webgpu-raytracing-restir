@@ -1,5 +1,10 @@
 import { markRaw, onBeforeUnmount, shallowRef, watch, type Ref } from 'vue';
+import {
+  discoverAvailableGpus,
+  type GpuAdapterPreference,
+} from '../../core/GpuContext';
 import { PathTracerRenderer } from '../../renderer/PathTracerRenderer';
+import type { CameraState } from '../../scene/Camera';
 import type { TransformTRS } from '../../scene/SceneManager';
 import { useRendererStore } from '../stores/useRendererStore';
 
@@ -14,29 +19,54 @@ export function useWebGpuRenderer(canvasRef: Ref<HTMLCanvasElement | null>) {
   let resizeObserver: ResizeObserver | null = null;
 
   /**
-   * Boots `PathTracerRenderer` against the mounted `<canvas>`, attaches a
-   * `ResizeObserver` for responsive swapchain/FrameGraph sizing, and starts
-   * the `requestAnimationFrame` loop.
+   * Probes available WebGPU adapter profiles and updates the Pinia GPU catalog.
    */
-  async function initialize(): Promise<void> {
+  async function refreshGpuList(): Promise<void> {
+    const gpus = await discoverAvailableGpus();
+    store.setAvailableGpus(gpus);
+  }
+
+  /**
+   * Boots `PathTracerRenderer` against the mounted `<canvas>` using the selected
+   * GPU adapter preference, attaches a `ResizeObserver`, and starts rendering.
+   */
+  async function initialize(
+    overridePreference?: GpuAdapterPreference,
+    savedCamera?: CameraState
+  ): Promise<void> {
     const canvas = canvasRef.value;
     if (!canvas) {
       return;
     }
 
+    const preference = overridePreference ?? store.selectedGpuPreference;
     store.setError(null);
     store.setReady(false, 'Negotiating WebGPU device & compiling WGSL pipelines...');
 
     try {
-      const engine = await PathTracerRenderer.create(canvas, {
-        onTelemetry: (telemetry) => store.setTelemetry(telemetry),
-        onSceneChanged: (models, instances) => store.setSceneSnapshot(models, instances),
-        onError: (msg) => store.setError(msg),
-      });
+      if (store.availableGpus.length === 0) {
+        await refreshGpuList();
+      }
+
+      const engine = await PathTracerRenderer.create(
+        canvas,
+        {
+          onTelemetry: (telemetry) => store.setTelemetry(telemetry),
+          onSceneChanged: (models, instances) => store.setSceneSnapshot(models, instances),
+          onError: (msg) => store.setError(msg),
+        },
+        preference
+      );
+
+      if (savedCamera) {
+        engine.camera.restoreState(savedCamera);
+      }
 
       rendererRef.value = markRaw(engine);
       engine.updateSettings(store.settings);
+      store.setActiveGpu(engine.activeAdapter, engine.capabilities);
 
+      resizeObserver?.disconnect();
       resizeObserver = new ResizeObserver((entries) => {
         const entry = entries[0];
         if (!entry || !rendererRef.value) {
@@ -50,11 +80,31 @@ export function useWebGpuRenderer(canvasRef: Ref<HTMLCanvasElement | null>) {
       resizeObserver.observe(canvas);
 
       engine.start();
-      store.setReady(true, 'ReSTIR GI active');
+      store.setReady(true, `ReSTIR GI active on ${engine.activeAdapter.label}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       store.setError(msg);
       store.setReady(false, 'Initialization failed');
+    }
+  }
+
+  /**
+   * Live-switches the active WebGPU adapter/device while preserving camera pose
+   * and ReSTIR GI settings. Unconfigures and destroys the old device cleanly first.
+   */
+  async function selectGpu(preference: GpuAdapterPreference): Promise<void> {
+    if (store.isSwitchingGpu) {
+      return;
+    }
+    const previousCamera = rendererRef.value?.camera.getState();
+    store.setGpuPreference(preference);
+    store.setSwitchingGpu(true, `Switching WebGPU adapter (${preference})...`);
+
+    try {
+      dispose();
+      await initialize(preference, previousCamera);
+    } finally {
+      store.setSwitchingGpu(false);
     }
   }
 
@@ -148,6 +198,8 @@ export function useWebGpuRenderer(canvasRef: Ref<HTMLCanvasElement | null>) {
   return {
     renderer: rendererRef,
     initialize,
+    refreshGpuList,
+    selectGpu,
     importFiles,
     importSampleModel,
     resetCornellScene,
