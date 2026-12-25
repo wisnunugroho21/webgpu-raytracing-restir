@@ -76,6 +76,11 @@ export class RestirPtSpatialPass implements RenderPassNode {
         {
           binding: 3,
           visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba16float' },
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.COMPUTE,
           buffer: { type: 'uniform' },
         },
       ],
@@ -124,7 +129,8 @@ export class RestirPtSpatialPass implements RenderPassNode {
           ctx.device,
           r.pathReservoirTemporalBuffers[0],
           r.pathReservoirSpatialBuffers[0],
-          r.rawIndirectView,
+          r.indirectDiffuseView,
+          r.indirectSpecularView,
           this.iterUniformBuffers[0],
           'PtSpatialIter0-P0'
         ),
@@ -132,7 +138,8 @@ export class RestirPtSpatialPass implements RenderPassNode {
           ctx.device,
           r.pathReservoirTemporalBuffers[1],
           r.pathReservoirSpatialBuffers[0],
-          r.rawIndirectView,
+          r.indirectDiffuseView,
+          r.indirectSpecularView,
           this.iterUniformBuffers[0],
           'PtSpatialIter0-P1'
         ),
@@ -141,7 +148,8 @@ export class RestirPtSpatialPass implements RenderPassNode {
         ctx.device,
         r.pathReservoirSpatialBuffers[0],
         r.pathReservoirSpatialBuffers[1],
-        r.rawIndirectView,
+        r.indirectDiffuseView,
+        r.indirectSpecularView,
         this.iterUniformBuffers[1],
         'PtSpatialIter1'
       );
@@ -191,7 +199,8 @@ export class RestirPtSpatialPass implements RenderPassNode {
     device: GPUDevice,
     inBuf: GPUBuffer,
     outBuf: GPUBuffer,
-    rawIndirectView: GPUTextureView,
+    indirectDiffView: GPUTextureView,
+    indirectSpecView: GPUTextureView,
     paramsBuf: GPUBuffer,
     label: string
   ): GPUBindGroup {
@@ -201,8 +210,9 @@ export class RestirPtSpatialPass implements RenderPassNode {
       entries: [
         { binding: 0, resource: { buffer: inBuf } },
         { binding: 1, resource: { buffer: outBuf } },
-        { binding: 2, resource: rawIndirectView },
-        { binding: 3, resource: { buffer: paramsBuf } },
+        { binding: 2, resource: indirectDiffView },
+        { binding: 3, resource: indirectSpecView },
+        { binding: 4, resource: { buffer: paramsBuf } },
       ],
     });
   }

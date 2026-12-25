@@ -20,6 +20,8 @@
 @group(1) @binding(7) var sceneTexTier1 : texture_2d_array<f32>;
 @group(1) @binding(8) var sceneTexTier2 : texture_2d_array<f32>;
 @group(1) @binding(9) var hdriEnvTex : texture_2d<f32>;
+// 2D sin(theta)-weighted Vose Alias Table for HDRI: rgba32float (prob, aliasFlatIdx, pdfSolidAngle, 0)
+@group(1) @binding(10) var hdriAliasTex : texture_2d<f32>;
 
 // Dispatches a packed `(tier << 16) | layer` texture handle to its resolution-tiered
 // `texture_2d_array<f32>` using explicit `textureSampleLevel` (mandatory in compute shaders
@@ -42,6 +44,26 @@ fn sampleSceneTexture(packedHandle : u32, uv : vec2<f32>, lod : f32) -> vec4<f32
         return textureSampleLevel(sceneTexTier2, linearSampler, wrappedUv, layer, lod);
     }
     return vec4<f32>(1.0);
+}
+
+// Returns the base resolution of a packed texture tier for Ray-Cone mip LOD calculation.
+fn getTextureTierResolution(packedHandle : u32) -> f32 {
+    let tier = packedHandle >> 16u;
+    if (tier == 0u) { return 512.0; }
+    if (tier == 1u) { return 1024.0; }
+    if (tier == 2u) { return 2048.0; }
+    return 512.0;
+}
+
+// Estimates texture mip LOD along a secondary ray cone based on travel distance and
+// surface roughness, eliminating texture shimmering in glossy reflections while improving cache hits.
+fn computeRayConeLod(hitDist : f32, roughness : f32, packedHandle : u32) -> f32 {
+    if (packedHandle == TEXTURE_HANDLE_NONE) {
+        return 0.0;
+    }
+    let texRes = getTextureTierResolution(packedHandle);
+    let coneSpread = max(hitDist * (0.002 + roughness * roughness * 0.12), 1e-4);
+    return clamp(log2(coneSpread * texRes * 0.5), 0.0, 8.0);
 }
 
 // Evaluates the equirectangular HDRI sky/studio dome in linear HDR space on ray misses.

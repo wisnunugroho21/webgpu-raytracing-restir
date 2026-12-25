@@ -30,12 +30,17 @@ import {
   DEBUG_VIEW_MODE_INDEX,
   FRAME_UNIFORMS_STRIDE_BYTES,
   FRAME_UNIFORMS_WORDS,
+  RESTIR_FLAG_BLOOM,
   RESTIR_FLAG_DENOISER,
+  RESTIR_FLAG_DIRECT_MIS,
   RESTIR_FLAG_HDRI,
+  RESTIR_FLAG_MS_GGX,
   RESTIR_FLAG_REFERENCE_MODE,
   RESTIR_FLAG_SPATIAL,
   RESTIR_FLAG_SUN_LIGHT,
+  RESTIR_FLAG_TAA,
   RESTIR_FLAG_TEMPORAL,
+  RESTIR_FLAG_VIRTUAL_REPROJ,
   RESTIR_FLAG_VISIBILITY_CHECK,
   type DebugViewMode,
 } from './GpuStructs';
@@ -46,6 +51,7 @@ import {
   createSharedBindGroupLayouts,
   type SharedLayouts,
 } from './SharedBindGroups';
+import { BloomPass } from './passes/BloomPass';
 import { DenoiserPass } from './passes/DenoiserPass';
 import { DirectLightPass } from './passes/DirectLightPass';
 import { GBufferPass, type BindGroupProvider } from './passes/GBufferPass';
@@ -55,6 +61,7 @@ import {
   type SpatialReuseConfigProvider,
 } from './passes/RestirPtSpatialPass';
 import { RestirPtTemporalPass } from './passes/RestirPtTemporalPass';
+import { TaaPass } from './passes/TaaPass';
 import { TonemapPass } from './passes/TonemapPass';
 
 /**
@@ -86,6 +93,13 @@ export interface RendererSettings {
   readonly exposureEv: number;
   readonly tonemapMode: 'agx' | 'aces';
   readonly animateOrb: boolean;
+  readonly enableTaa: boolean;
+  readonly taaBlend: number;
+  readonly enableBloom: boolean;
+  readonly bloomStrength: number;
+  readonly enableMultiScatterGgx: boolean;
+  readonly enableDirectMis: boolean;
+  readonly enableVirtualReproj: boolean;
 }
 
 export const DEFAULT_RENDERER_SETTINGS: RendererSettings = {
@@ -114,6 +128,13 @@ export const DEFAULT_RENDERER_SETTINGS: RendererSettings = {
   exposureEv: 0.0,
   tonemapMode: 'agx',
   animateOrb: false,
+  enableTaa: true,
+  taaBlend: 0.88,
+  enableBloom: true,
+  bloomStrength: 0.045,
+  enableMultiScatterGgx: true,
+  enableDirectMis: true,
+  enableVirtualReproj: true,
 };
 
 /**
@@ -170,6 +191,7 @@ export class PathTracerRenderer
 
   private readonly spatialPass: RestirPtSpatialPass;
   private readonly denoiserPass: DenoiserPass;
+  private readonly bloomPass: BloomPass;
 
   private settings: RendererSettings = DEFAULT_RENDERER_SETTINGS;
   private rafId: number | null = null;
@@ -198,6 +220,7 @@ export class PathTracerRenderer
     sceneBindGroup: GPUBindGroup,
     spatialPass: RestirPtSpatialPass,
     denoiserPass: DenoiserPass,
+    bloomPass: BloomPass,
     callbacks: RendererCallbacks
   ) {
     this.canvas = canvas;
@@ -216,6 +239,7 @@ export class PathTracerRenderer
     this.sceneResourceKey = scene.gpuResourceVersionKey;
     this.spatialPass = spatialPass;
     this.denoiserPass = denoiserPass;
+    this.bloomPass = bloomPass;
     this.callbacks = callbacks;
   }
 
@@ -246,10 +270,11 @@ export class PathTracerRenderer
     });
 
     const linearSampler = device.createSampler({
-      label: 'LinearWrapSampler',
+      label: 'LinearAnisoWrapSampler',
       magFilter: 'linear',
       minFilter: 'linear',
       mipmapFilter: 'linear',
+      maxAnisotropy: 16,
       addressModeU: 'repeat',
       addressModeV: 'repeat',
     });
@@ -291,6 +316,8 @@ export class PathTracerRenderer
       ptTemporalPass,
       ptSpatialPass,
       denoiserPass,
+      taaPass,
+      bloomPass,
       tonemapPass,
     ] = await Promise.all([
       GBufferPass.create(device, cache, layouts, scene, provider),
@@ -299,6 +326,8 @@ export class PathTracerRenderer
       RestirPtTemporalPass.create(device, cache, layouts, provider),
       RestirPtSpatialPass.create(device, cache, layouts, provider, spatialCfgProvider),
       DenoiserPass.create(device, cache, layouts, provider),
+      TaaPass.create(device, cache, layouts, provider),
+      BloomPass.create(device, cache, layouts, provider),
       TonemapPass.create(device, cache, layouts, gpu.presentationFormat, provider),
     ]);
 
@@ -309,6 +338,8 @@ export class PathTracerRenderer
       ptTemporalPass,
       ptSpatialPass,
       denoiserPass,
+      taaPass,
+      bloomPass,
       tonemapPass,
     ]);
 
@@ -326,6 +357,7 @@ export class PathTracerRenderer
       sceneBindGroup,
       ptSpatialPass,
       denoiserPass,
+      bloomPass,
       callbacks
     );
     rendererRef = renderer;
@@ -391,6 +423,8 @@ export class PathTracerRenderer
       next.enableHdri !== this.settings.enableHdri ||
       next.hdriIntensity !== this.settings.hdriIntensity ||
       next.maxBounces !== this.settings.maxBounces ||
+      next.enableMultiScatterGgx !== this.settings.enableMultiScatterGgx ||
+      next.enableDirectMis !== this.settings.enableDirectMis ||
       next.referenceMode !== this.settings.referenceMode ||
       next.debugMode !== this.settings.debugMode;
 
@@ -572,6 +606,7 @@ export class PathTracerRenderer
     this.stop();
     this.spatialPass.destroy();
     this.denoiserPass.destroy();
+    this.bloomPass.destroy();
     this.frameGraph.destroy();
     this.profiler.destroy();
     this.scene.destroy();
@@ -635,7 +670,7 @@ export class PathTracerRenderer
       resources.width,
       resources.height,
       this.frameIndex,
-      this.settings.enableDenoiser && !this.settings.referenceMode
+      (this.settings.enableTaa || this.settings.enableDenoiser) && !this.settings.referenceMode
     );
 
     if (sceneChanged || camSnap.movedThisFrame) {
@@ -718,6 +753,11 @@ export class PathTracerRenderer
     if (this.settings.referenceMode) flags |= RESTIR_FLAG_REFERENCE_MODE;
     if (this.settings.enableSunLight) flags |= RESTIR_FLAG_SUN_LIGHT;
     if (this.settings.enableHdri) flags |= RESTIR_FLAG_HDRI;
+    if (this.settings.enableTaa) flags |= RESTIR_FLAG_TAA;
+    if (this.settings.enableBloom) flags |= RESTIR_FLAG_BLOOM;
+    if (this.settings.enableMultiScatterGgx) flags |= RESTIR_FLAG_MS_GGX;
+    if (this.settings.enableDirectMis) flags |= RESTIR_FLAG_DIRECT_MIS;
+    if (this.settings.enableVirtualReproj) flags |= RESTIR_FLAG_VIRTUAL_REPROJ;
 
     u32[76] = flags >>> 0;
     u32[77] = this.settings.maxTemporalM >>> 0;
@@ -758,6 +798,18 @@ export class PathTracerRenderer
     f32[117] = this.settings.minReconnectDist;
     f32[118] = this.settings.maxReplayBounces;
     f32[119] = 0;
+
+    // Visual Quality & HDRI Alias Table metadata (bytes 480..511)
+    f32[120] = this.scene.lights.totalEmissivePower;
+    f32[121] = this.scene.lights.totalHdriPower * this.settings.hdriIntensity;
+    f32[122] = this.settings.bloomStrength;
+    f32[123] = this.settings.taaBlend;
+
+    const [hdriW, hdriH] = this.scene.lights.hdriDimensions;
+    u32[124] = hdriW >>> 0;
+    u32[125] = hdriH >>> 0;
+    u32[126] = 0;
+    u32[127] = 0;
 
     this.gpu.device.queue.writeBuffer(this.frameUniformBuffer, 0, this.frameStaging);
   }

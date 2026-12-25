@@ -41,7 +41,7 @@ fn emptyPathReservoir() -> PathReservoir {
 
 // Bitfield layout of PathReservoir.M_and_flags:
 // [0..11]: M (0..4095) | [12..15]: rcBounce k (0..15) | [16..19]: pathLen L (0..15)
-// [20..21]: rcType (0..3) | [22..31]: frame age (0..1023)
+// [20..21]: rcType (0..3) | [22..30]: frame age (0..511) | [31]: isPrimarySpecular (0..1)
 
 fn getPtM(r : PathReservoir) -> u32 {
     return r.M_and_flags & 0xfffu;
@@ -60,23 +60,40 @@ fn getPtRcType(r : PathReservoir) -> u32 {
 }
 
 fn getPtAge(r : PathReservoir) -> u32 {
-    return (r.M_and_flags >> 22u) & 0x3ffu;
+    return (r.M_and_flags >> 22u) & 0x1ffu;
 }
 
-fn packPtFlags(M : u32, rcBounce : u32, pathLen : u32, rcType : u32, age : u32) -> u32 {
+fn isPtPrimarySpecular(r : PathReservoir) -> bool {
+    return ((r.M_and_flags >> 31u) & 1u) != 0u;
+}
+
+fn packPtFlagsEx(
+    M : u32,
+    rcBounce : u32,
+    pathLen : u32,
+    rcType : u32,
+    age : u32,
+    isSpec : bool
+) -> u32 {
     let m = min(M, 4095u) & 0xfffu;
     let k = min(rcBounce, 15u) & 0xfu;
     let l = min(pathLen, 15u) & 0xfu;
     let t = (rcType & 0x3u);
-    let a = min(age, 1023u) & 0x3ffu;
-    return (a << 22u) | (t << 20u) | (l << 16u) | (k << 12u) | m;
+    let a = min(age, 511u) & 0x1ffu;
+    let s = select(0u, 1u, isSpec);
+    return (s << 31u) | (a << 22u) | (t << 20u) | (l << 16u) | (k << 12u) | m;
+}
+
+fn packPtFlags(M : u32, rcBounce : u32, pathLen : u32, rcType : u32, age : u32) -> u32 {
+    return packPtFlagsEx(M, rcBounce, pathLen, rcType, age, false);
 }
 
 fn setPtMAge(r : ptr<function, PathReservoir>, M : u32, age : u32) {
     let k = getPtRcBounce(*r);
     let l = getPtPathLen(*r);
     let t = getPtRcType(*r);
-    (*r).M_and_flags = packPtFlags(M, k, l, t, age);
+    let s = isPtPrimarySpecular(*r);
+    (*r).M_and_flags = packPtFlagsEx(M, k, l, t, age, s);
 }
 
 // Packs linear albedo RGB + metallic into unorm8x4 so BSDF re-evaluation at x_k

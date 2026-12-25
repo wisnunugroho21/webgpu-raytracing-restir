@@ -3,6 +3,25 @@
 // ============================================================================
 
 #include "../common/bindings.wgsl"
+#include "../common/pbr.wgsl"
+
+// Fragment-only hardware anisotropic texture lookup (uses screen-space quad derivatives
+// across full GPU mip chains with maxAnisotropy = 16 for crisp oblique surfaces).
+fn sampleSceneTextureAniso(packedHandle : u32, uv : vec2<f32>) -> vec4<f32> {
+    let tier = packedHandle >> 16u;
+    let layer = i32(packedHandle & 0xffffu);
+    // Compute derivatives outside divergent branches via uniform-safe fallback sampling
+    let s0 = textureSample(sceneTexTier0, linearSampler, uv, select(0, layer, tier == 0u));
+    let s1 = textureSample(sceneTexTier1, linearSampler, uv, select(0, layer, tier == 1u));
+    let s2 = textureSample(sceneTexTier2, linearSampler, uv, select(0, layer, tier == 2u));
+    if (packedHandle == TEXTURE_HANDLE_NONE) {
+        return vec4<f32>(1.0);
+    }
+    if (tier == 0u) { return s0; }
+    if (tier == 1u) { return s1; }
+    if (tier == 2u) { return s2; }
+    return vec4<f32>(1.0);
+}
 
 struct VertexInput {
     @location(0) pos_uvX : vec4<f32>,
@@ -64,10 +83,15 @@ fn fs_main(in : VertexOutput) -> GBufferOutput {
     let mat = materials[in.materialId];
     let flags = bitcast<u32>(mat.roughness_ior_alphaCut_flags.w);
 
+    // Sample all 4 texture slots in uniform control flow BEFORE any alpha-mask discard
+    let baseSample = sampleSceneTextureAniso(mat.texHandles.x, in.uv);
+    let mrSample = sampleSceneTextureAniso(mat.texHandles.y, in.uv);
+    let normSample = sampleSceneTextureAniso(mat.texHandles.z, in.uv);
+    let emSample = sampleSceneTextureAniso(mat.texHandles.w, in.uv);
+
     var baseColor = mat.baseColorFactor;
     if (mat.texHandles.x != TEXTURE_HANDLE_NONE) {
-        let sampled = sampleSceneTexture(mat.texHandles.x, in.uv, 0.0);
-        baseColor = vec4<f32>(baseColor.rgb * srgbToLinear(sampled.rgb), baseColor.a * sampled.a);
+        baseColor = vec4<f32>(baseColor.rgb * srgbToLinear(baseSample.rgb), baseColor.a * baseSample.a);
     }
 
     if ((flags & MATERIAL_FLAG_ALPHA_MASK) != 0u && baseColor.a < mat.roughness_ior_alphaCut_flags.z) {
@@ -77,33 +101,32 @@ fn fs_main(in : VertexOutput) -> GBufferOutput {
     var metallic = mat.emissiveFactor_metallic.w;
     var roughness = mat.roughness_ior_alphaCut_flags.x;
     if (mat.texHandles.y != TEXTURE_HANDLE_NONE) {
-        let mr = sampleSceneTexture(mat.texHandles.y, in.uv, 0.0);
-        roughness = roughness * mr.g;
-        metallic = metallic * mr.b;
+        roughness = roughness * mrSample.g;
+        metallic = metallic * mrSample.b;
     }
     roughness = clamp(roughness, 0.04, 1.0);
     metallic = clamp(metallic, 0.0, 1.0);
 
     var emissive = mat.emissiveFactor_metallic.xyz;
     if (mat.texHandles.w != TEXTURE_HANDLE_NONE) {
-        let emTex = sampleSceneTexture(mat.texHandles.w, in.uv, 0.0).rgb;
-        emissive = emissive * srgbToLinear(emTex);
+        emissive = emissive * srgbToLinear(emSample.rgb);
     }
 
-    // Orient shading normal toward the camera rather than trusting triangle winding,
-    // guaranteeing third-party glTF/GLB assets with inverted winding or negative scales shade cleanly.
+    // Orient shading normal toward the camera and smoothly clamp grazing silhouettes
     let viewVec = safeNormalize(frame.cameraPos_near.xyz - in.worldPos);
     var N = safeNormalize(in.worldNormal);
     if (dot(N, viewVec) < 0.0) {
         N = -N;
     }
+    let geoN = N;
 
     if (mat.texHandles.z != TEXTURE_HANDLE_NONE) {
         let T = safeNormalize(in.worldTangent.xyz - N * dot(N, in.worldTangent.xyz));
         let B = cross(N, T) * in.worldTangent.w;
-        let mapN = sampleSceneTexture(mat.texHandles.z, in.uv, 0.0).xyz * 2.0 - 1.0;
+        let mapN = normSample.xyz * 2.0 - 1.0;
         N = safeNormalize(T * mapN.x + B * mapN.y + N * mapN.z);
     }
+    N = sanitizeGrazingNormal(N, geoN, viewVec);
 
     // Compute unjittered screen-space velocity (`currUV - prevUV`) for temporal reprojection
     // in both ReSTIR PT Temporal Reuse and SVGF Temporal Accumulation.

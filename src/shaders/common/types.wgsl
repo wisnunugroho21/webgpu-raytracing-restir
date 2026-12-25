@@ -9,6 +9,11 @@ const RESTIR_FLAG_DENOISER : u32 = 1u << 3u;
 const RESTIR_FLAG_REFERENCE_MODE : u32 = 1u << 4u;
 const RESTIR_FLAG_SUN_LIGHT : u32 = 1u << 5u;
 const RESTIR_FLAG_HDRI : u32 = 1u << 6u;
+const RESTIR_FLAG_TAA : u32 = 1u << 7u;
+const RESTIR_FLAG_BLOOM : u32 = 1u << 8u;
+const RESTIR_FLAG_MS_GGX : u32 = 1u << 9u;
+const RESTIR_FLAG_DIRECT_MIS : u32 = 1u << 10u;
+const RESTIR_FLAG_VIRTUAL_REPROJ : u32 = 1u << 11u;
 
 const RC_TYPE_INVALID : u32 = 0u;
 const RC_TYPE_SURFACE : u32 = 1u;
@@ -102,6 +107,8 @@ struct FrameUniforms {
     invPrevViewProj : mat4x4<f32>,      // Unprojects prevUV for exact temporal inverse shifts
     prevCameraPos_pad : vec4<f32>,      // xyz = previous frame camera position
     ptParams : vec4<f32>,               // x=minReconnectRoughness, y=minReconnectDist, z=maxReplayBounces, w=0
+    lightPower_quality : vec4<f32>,     // x=totalEmissivePower, y=totalHdriPower, z=bloomStrength, w=taaBlend
+    hdriDims_pad : vec4<u32>,           // x=hdriWidth, y=hdriHeight, z=0, w=0
 };
 
 struct HitInfo {

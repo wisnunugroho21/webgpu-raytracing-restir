@@ -1,9 +1,10 @@
 // ============================================================================
-// Pass 7: Albedo Remodulation, AgX / ACES Tone Mapping & Debug Visualizer
+// Pass 9: Bloom Composite, AgX / ACES Tone Mapping, 1-LSB Dithering & Debug Views
 // ============================================================================
 
 #include "../common/types.wgsl"
 #include "../common/math.wgsl"
+#include "../common/rng.wgsl"
 
 @group(0) @binding(0) var<uniform> frame : FrameUniforms;
 @group(0) @binding(1) var linearSampler : sampler;
@@ -17,9 +18,9 @@
 @group(1) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
 @group(1) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
-@group(2) @binding(0) var directLightTex : texture_2d<f32>;
-@group(2) @binding(1) var denoisedIndirectTex : texture_2d<f32>;
-@group(2) @binding(2) var rawIndirectTex : texture_2d<f32>;
+@group(2) @binding(0) var taaHdrTex : texture_2d<f32>;
+@group(2) @binding(1) var bloomTex : texture_2d<f32>;
+@group(2) @binding(2) var directDiffDebugTex : texture_2d<f32>;
 @group(2) @binding(3) var referenceAccumTex : texture_2d<f32>;
 
 struct FullscreenOut {
@@ -27,8 +28,6 @@ struct FullscreenOut {
     @location(0) uv : vec2<f32>,
 };
 
-// Generates a single oversized fullscreen triangle from `@builtin(vertex_index)` (0..2)
-// without needing a vertex buffer, avoiding diagonal seam overdraw of a 2-triangle quad.
 @vertex
 fn vs_main(@builtin(vertex_index) vid : u32) -> FullscreenOut {
     let x = f32((vid << 1u) & 2u);
@@ -76,22 +75,30 @@ fn tonemapAgx(val : vec3<f32>) -> vec3<f32> {
     return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn applyTonemapAndGamma(hdrColor : vec3<f32>) -> vec3<f32> {
+// Applies exposure, filmic tone mapping, sRGB gamma, and 1-LSB triangular IGN dithering
+// to eliminate 8-bit Mach-band color stepping on smooth wall gradients.
+fn applyTonemapAndDither(hdrColor : vec3<f32>, pixelPos : vec2<f32>) -> vec3<f32> {
     let exposure = exp2(frame.sunColor_exposure.w);
     let exposed = max(hdrColor * exposure, vec3<f32>(0.0));
     let mapped = select(tonemapAgx(exposed), tonemapAces(exposed), frame.tuningParams.w > 0.5);
-    return pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    let gamma = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+
+    let f = frame.resolution_frame_accum.z;
+    let n1 = interleavedGradientNoise(pixelPos, f);
+    let n2 = interleavedGradientNoise(pixelPos + vec2<f32>(17.0, 31.0), f);
+    let dither = (n1 - n2) / 255.0;
+    return clamp(gamma + vec3<f32>(dither), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Remodulate denoised irradiance with full-resolution G-Buffer albedo/metallic before
-// adding direct emission and applying filmic tone mapping (AgX default, or ACES).
 @fragment
 fn fs_main(in : FullscreenOut) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(floor(in.pos.xy));
     let gbNorm = textureLoad(gbNormalRoughDepth, coord, 0);
     let gbAlbedo = textureLoad(gbAlbedoMetallic, coord, 0);
     let gbMotion = textureLoad(gbMotionMeta, coord, 0);
-    let gbEmissive = textureLoad(gbEmissive, coord, 0);
+
+    // Sample bloom outside non-uniform branches for WGSL fragment uniformity compliance
+    let bloomSample = textureSample(bloomTex, linearSampler, in.uv).rgb;
 
     let debugMode = frame.restirConfig.w;
     let flags = frame.restirConfig.x;
@@ -113,35 +120,29 @@ fn fs_main(in : FullscreenOut) -> @location(0) vec4<f32> {
         return vec4<f32>(m.x, m.y, 0.0, 1.0);
     }
     if (debugMode == 7u) {
-        let heat = textureLoad(directLightTex, coord, 0).rgb;
+        let heat = textureLoad(directDiffDebugTex, coord, 0).rgb;
         return vec4<f32>(heat, 1.0);
     }
 
-    let direct = textureLoad(directLightTex, coord, 0).rgb;
-    let denoiserOn = (flags & RESTIR_FLAG_DENOISER) != 0u;
-    let remodFactor = max(mix(gbAlbedo.rgb, vec3<f32>(1.0), gbAlbedo.a), vec3<f32>(0.05));
-    let rawIndirect = select(vec3<f32>(0.0), textureLoad(rawIndirectTex, coord, 0).rgb * remodFactor, isHit);
-    let denoisedTotal = select(direct, textureLoad(denoisedIndirectTex, coord, 0).rgb * remodFactor, isHit);
-    let restirCombined = select(direct + rawIndirect + gbEmissive.rgb, denoisedTotal + gbEmissive.rgb, denoiserOn);
+    var restirHdr = sanitizeRadiance(textureLoad(taaHdrTex, coord, 0).rgb);
+    if ((flags & RESTIR_FLAG_BLOOM) != 0u && debugMode == 0u) {
+        let bloomStrength = clamp(frame.lightPower_quality.z, 0.0, 0.35);
+        restirHdr = mix(restirHdr, sanitizeRadiance(bloomSample), bloomStrength);
+    }
 
     var hdrColor : vec3<f32>;
-
     if ((flags & RESTIR_FLAG_REFERENCE_MODE) != 0u && debugMode != 8u) {
         hdrColor = textureLoad(referenceAccumTex, coord, 0).rgb;
-    } else if (debugMode == 1u) {
-        hdrColor = select(rawIndirect, select(vec3<f32>(0.0), textureLoad(denoisedIndirectTex, coord, 0).rgb * remodFactor, isHit), denoiserOn);
-    } else if (debugMode == 2u) {
-        hdrColor = direct + gbEmissive.rgb;
     } else if (debugMode == 8u) {
         let splitX = frame.tuningParams.y;
         if (abs(in.uv.x - splitX) < 0.0018) {
             return vec4<f32>(0.25, 0.85, 1.0, 1.0);
         }
         let refFull = textureLoad(referenceAccumTex, coord, 0).rgb;
-        hdrColor = select(restirCombined, refFull, in.uv.x < splitX);
+        hdrColor = select(restirHdr, refFull, in.uv.x < splitX);
     } else {
-        hdrColor = restirCombined;
+        hdrColor = restirHdr;
     }
 
-    return vec4<f32>(applyTonemapAndGamma(hdrColor), 1.0);
+    return vec4<f32>(applyTonemapAndDither(hdrColor, in.pos.xy), 1.0);
 }

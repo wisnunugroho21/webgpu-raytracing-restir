@@ -143,7 +143,11 @@ fn shiftPath(
             if (!hit.hit) {
                 // Only valid if this pure replay path escaped on its exact canonical bounce
                 if (b == pathLen && srcR.rcRoughness < 0.0) {
-                    let skyF = sanitizeRadiance(throughput * evaluateHdriEnv(bsdf.dir));
+                    var skyRad = evaluateHdriEnv(bsdf.dir);
+                    if (b == 1u && (frame.restirConfig.x & RESTIR_FLAG_DIRECT_MIS) != 0u) {
+                        skyRad = skyRad * powerHeuristic(bsdf.pdf, pdfHdriLight(bsdf.dir));
+                    }
+                    let skyF = sanitizeRadiance(throughput * skyRad);
                     let pHat = luminance(skyF);
                     if (pHat > 1e-6) {
                         result.pathF = skyF;

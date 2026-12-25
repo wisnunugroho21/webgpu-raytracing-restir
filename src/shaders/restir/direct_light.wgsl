@@ -1,5 +1,6 @@
 // ============================================================================
-// Pass 2: Direct Illumination (Alias Table NEE + Sun) & Progressive Reference PT
+// Pass 2: Split Direct Illumination (Veach Power-Heuristic MIS + 2D HDRI NEE)
+//         & Progressive Ground-Truth Reference Path Tracer
 // ============================================================================
 
 #include "../lights/light_sampling.wgsl"
@@ -12,12 +13,13 @@
 @group(2) @binding(5) var gbPrevNormalRoughDepth : texture_2d<f32>;
 @group(2) @binding(6) var gbPrevAlbedoMetallic : texture_2d<f32>;
 
-@group(3) @binding(0) var directLightOut : texture_storage_2d<rgba16float, write>;
-@group(3) @binding(1) var referenceAccumPrev : texture_2d<f32>;
-@group(3) @binding(2) var referenceAccumOut : texture_storage_2d<rgba32float, write>;
+@group(3) @binding(0) var directDiffuseOut : texture_storage_2d<rgba16float, write>;
+@group(3) @binding(1) var directSpecularOut : texture_storage_2d<rgba16float, write>;
+@group(3) @binding(2) var referenceAccumPrev : texture_2d<f32>;
+@group(3) @binding(3) var referenceAccumOut : texture_storage_2d<rgba32float, write>;
 
 // Progressive unbiased multi-bounce Monte Carlo path tracer used as ground-truth
-// reference (`referenceMode` / `splitReference`) to validate ReSTIR PT convergence and energy conservation.
+// reference (`referenceMode` / `splitReference`) to validate ReSTIR PT energy conservation.
 fn traceReferencePath(
     pixel : vec2<u32>,
     res : vec2<f32>,
@@ -44,12 +46,10 @@ fn traceReferencePath(
         let surf = evaluateHitSurface(hit, rayDir);
         let V = -rayDir;
 
-        // Add direct emission only on primary hit (subsequent hits are accounted by NEE)
         if (bounce == 0u) {
             radiance += throughput * surf.emissive;
         }
 
-        // Next Event Estimation (Emissive Alias Table + Sun)
         let direct = evaluateDirectLighting(
             surf.position,
             surf.geoNormal,
@@ -82,7 +82,6 @@ fn traceReferencePath(
 
         throughput = throughput * bsdf.weight;
 
-        // Russian Roulette after bounce 1
         if (bounce >= 1u) {
             let pSurvive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
             if (randF32(rng) > pSurvive) {
@@ -141,7 +140,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
             clamp(1.0 - abs(heat - 0.5) * 2.0, 0.0, 1.0),
             clamp(1.0 - heat * 2.0, 0.0, 1.0)
         );
-        textureStore(directLightOut, coord, vec4<f32>(heatColor, 1.0));
+        textureStore(directDiffuseOut, coord, vec4<f32>(heatColor, 1.0));
+        textureStore(directSpecularOut, coord, vec4<f32>(0.0));
         return;
     }
 
@@ -150,7 +150,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     if (viewDist <= 0.0) {
         let worldFar = reconstructWorldPos(uv, 0.999, frame.invViewProj);
         let skyDir = safeNormalize(worldFar - frame.cameraPos_near.xyz);
-        textureStore(directLightOut, coord, vec4<f32>(evaluateHdriEnv(skyDir), 0.0));
+        textureStore(directDiffuseOut, coord, vec4<f32>(evaluateHdriEnv(skyDir), 0.0));
+        textureStore(directSpecularOut, coord, vec4<f32>(0.0));
         return;
     }
 
@@ -162,17 +163,16 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let albedo = gbAlbedo.rgb;
     let metallic = gbAlbedo.a;
     let V = safeNormalize(frame.cameraPos_near.xyz - worldPos);
+    let NdotV = max(dot(N, V), 1e-4);
 
-    let direct = evaluateDirectLighting(
-        worldPos,
-        N,
-        N,
-        V,
-        albedo,
-        metallic,
-        roughness,
-        &rng,
-        false
+    let split = evaluateDirectLightingSplitMis(
+        worldPos, N, N, V, albedo, metallic, roughness, &rng
     );
-    textureStore(directLightOut, coord, vec4<f32>(direct, 1.0));
+
+    // Demodulate Diffuse and Specular separately for dual-channel SVGF denoising!
+    let diffDemod = sanitizeRadiance(split.diffuse / getDiffuseDemodFactor(albedo, metallic));
+    let specDemod = sanitizeRadiance(split.specular / getSpecularDemodFactor(albedo, metallic, roughness, NdotV));
+
+    textureStore(directDiffuseOut, coord, vec4<f32>(diffDemod, 1.0));
+    textureStore(directSpecularOut, coord, vec4<f32>(specDemod, split.specHitDist));
 }

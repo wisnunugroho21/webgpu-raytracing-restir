@@ -3,6 +3,7 @@
 // ============================================================================
 
 #include "../common/bindings.wgsl"
+#include "../common/pbr.wgsl"
 #include "./intersect.wgsl"
 
 const BVH_STACK_SIZE : u32 = 24u;
@@ -319,8 +320,12 @@ fn evaluateHitSurface(hit : HitInfo, rayDir : vec3<f32>) -> SurfaceData {
     let v2 = vertices[inst.vertexOffset + indices[idxBase + 2u]];
 
     let w = 1.0 - hit.u - hit.v;
+    let bary = vec3<f32>(w, hit.u, hit.v);
     let localPos = v0.pos_uvX.xyz * w + v1.pos_uvX.xyz * hit.u + v2.pos_uvX.xyz * hit.v;
-    let worldPos = (inst.objectToWorld * vec4<f32>(localPos, 1.0)).xyz;
+    let wPos0 = (inst.objectToWorld * vec4<f32>(v0.pos_uvX.xyz, 1.0)).xyz;
+    let wPos1 = (inst.objectToWorld * vec4<f32>(v1.pos_uvX.xyz, 1.0)).xyz;
+    let wPos2 = (inst.objectToWorld * vec4<f32>(v2.pos_uvX.xyz, 1.0)).xyz;
+    var worldPos = (inst.objectToWorld * vec4<f32>(localPos, 1.0)).xyz;
 
     let e1 = v1.pos_uvX.xyz - v0.pos_uvX.xyz;
     let e2 = v2.pos_uvX.xyz - v0.pos_uvX.xyz;
@@ -333,8 +338,13 @@ fn evaluateHitSurface(hit : HitInfo, rayDir : vec3<f32>) -> SurfaceData {
     ));
 
     var geoN = safeNormalize(normalMat * localGeoN);
-    let localShadeN = v0.norm_uvY.xyz * w + v1.norm_uvY.xyz * hit.u + v2.norm_uvY.xyz * hit.v;
-    var shadeN = safeNormalize(normalMat * localShadeN);
+    let wN0 = safeNormalize(normalMat * v0.norm_uvY.xyz);
+    let wN1 = safeNormalize(normalMat * v1.norm_uvY.xyz);
+    let wN2 = safeNormalize(normalMat * v2.norm_uvY.xyz);
+    var shadeN = safeNormalize(wN0 * w + wN1 * hit.u + wN2 * hit.v);
+
+    // Apply Estevez & Kulla smooth shadow-terminator offset on convex smooth-shaded meshes
+    worldPos = shadowTerminatorFix(worldPos, wPos0, wPos1, wPos2, wN0, wN1, wN2, bary);
 
     let uv = vec2<f32>(
         v0.pos_uvX.w * w + v1.pos_uvX.w * hit.u + v2.pos_uvX.w * hit.v,
@@ -342,16 +352,19 @@ fn evaluateHitSurface(hit : HitInfo, rayDir : vec3<f32>) -> SurfaceData {
     );
 
     let mat = materials[inst.materialId];
+    let baseRough = mat.roughness_ior_alphaCut_flags.x;
+    let albedoLod = computeRayConeLod(hit.t, baseRough, mat.texHandles.x);
     var albedo = mat.baseColorFactor.rgb;
     if (mat.texHandles.x != TEXTURE_HANDLE_NONE) {
-        let texColor = sampleSceneTexture(mat.texHandles.x, uv, 1.0).rgb;
+        let texColor = sampleSceneTexture(mat.texHandles.x, uv, albedoLod).rgb;
         albedo = albedo * srgbToLinear(texColor);
     }
 
     var metallic = mat.emissiveFactor_metallic.w;
-    var roughness = mat.roughness_ior_alphaCut_flags.x;
+    var roughness = baseRough;
     if (mat.texHandles.y != TEXTURE_HANDLE_NONE) {
-        let mr = sampleSceneTexture(mat.texHandles.y, uv, 1.0);
+        let mrLod = computeRayConeLod(hit.t, baseRough, mat.texHandles.y);
+        let mr = sampleSceneTexture(mat.texHandles.y, uv, mrLod);
         roughness = roughness * mr.g;
         metallic = metallic * mr.b;
     }
@@ -360,7 +373,8 @@ fn evaluateHitSurface(hit : HitInfo, rayDir : vec3<f32>) -> SurfaceData {
 
     var emissive = mat.emissiveFactor_metallic.xyz;
     if (mat.texHandles.w != TEXTURE_HANDLE_NONE) {
-        let emTex = sampleSceneTexture(mat.texHandles.w, uv, 1.0).rgb;
+        let emLod = computeRayConeLod(hit.t, roughness, mat.texHandles.w);
+        let emTex = sampleSceneTexture(mat.texHandles.w, uv, emLod).rgb;
         emissive = emissive * srgbToLinear(emTex);
     }
 
@@ -369,17 +383,19 @@ fn evaluateHitSurface(hit : HitInfo, rayDir : vec3<f32>) -> SurfaceData {
         let T = safeNormalize((inst.objectToWorld * vec4<f32>(localTan, 0.0)).xyz);
         let orthoT = safeNormalize(T - shadeN * dot(shadeN, T));
         let B = cross(shadeN, orthoT) * v0.tangent.w;
-        let mapN = sampleSceneTexture(mat.texHandles.z, uv, 1.0).xyz * 2.0 - 1.0;
+        let normLod = computeRayConeLod(hit.t, roughness, mat.texHandles.z);
+        let mapN = sampleSceneTexture(mat.texHandles.z, uv, normLod).xyz * 2.0 - 1.0;
         shadeN = safeNormalize(orthoT * mapN.x + B * mapN.y + shadeN * mapN.z);
     }
 
-    // Orient normals toward incoming ray for double-sided shading stability
+    // Orient normals toward incoming ray and clamp grazing normals above geometric horizon
     if (dot(geoN, rayDir) > 0.0) {
         geoN = -geoN;
     }
     if (dot(shadeN, geoN) < 0.0) {
         shadeN = -shadeN;
     }
+    shadeN = sanitizeGrazingNormal(shadeN, geoN, -rayDir);
 
     var surf : SurfaceData;
     surf.position = worldPos;

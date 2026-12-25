@@ -25,8 +25,8 @@ export const EMISSIVE_TRI_WORDS = 16;
 export const PATH_RESERVOIR_STRIDE_BYTES = 64; // 4 x vec4
 export const PATH_RESERVOIR_WORDS = 16;
 
-export const FRAME_UNIFORMS_STRIDE_BYTES = 480; // 30 x vec4
-export const FRAME_UNIFORMS_WORDS = 120;
+export const FRAME_UNIFORMS_STRIDE_BYTES = 512; // 32 x vec4
+export const FRAME_UNIFORMS_WORDS = 128;
 
 export const STRUCT_FIELD_OFFSETS = {
   PackedVertex: {
@@ -101,6 +101,8 @@ export const STRUCT_FIELD_OFFSETS = {
     invPrevViewProj: 384,
     prevCameraPos_pad: 448,
     ptParams: 464,
+    lightPower_quality: 480,
+    hdriDims_pad: 496,
     byteSize: FRAME_UNIFORMS_STRIDE_BYTES,
   },
 } as const;
@@ -112,6 +114,11 @@ export const RESTIR_FLAG_DENOISER = 1 << 3;
 export const RESTIR_FLAG_REFERENCE_MODE = 1 << 4;
 export const RESTIR_FLAG_SUN_LIGHT = 1 << 5;
 export const RESTIR_FLAG_HDRI = 1 << 6;
+export const RESTIR_FLAG_TAA = 1 << 7;
+export const RESTIR_FLAG_BLOOM = 1 << 8;
+export const RESTIR_FLAG_MS_GGX = 1 << 9;
+export const RESTIR_FLAG_DIRECT_MIS = 1 << 10;
+export const RESTIR_FLAG_VIRTUAL_REPROJ = 1 << 11;
 
 export const RC_TYPE_INVALID = 0;
 export const RC_TYPE_SURFACE = 1;
@@ -246,20 +253,22 @@ export interface PathReservoirFlags {
   readonly pathLen: number;
   readonly rcType: number;
   readonly age: number;
+  readonly isPrimarySpecular?: boolean;
 }
 
 /**
  * Packs ReSTIR PT reservoir metadata into a single 32-bit word:
  * `[0..11]: M (0..4095) | [12..15]: rcBounce k (0..15) | [16..19]: pathLen L (0..15) |
- *  [20..21]: rcType (0..3) | [22..31]: frame age (0..1023)`.
+ *  [20..21]: rcType (0..3) | [22..30]: frame age (0..511) | [31]: isPrimarySpecular (0..1)`.
  */
 export function packPathFlags(flags: PathReservoirFlags): number {
   const m = Math.max(0, Math.min(4095, Math.floor(flags.M))) & 0xfff;
   const k = Math.max(0, Math.min(15, Math.floor(flags.rcBounce))) & 0xf;
   const l = Math.max(0, Math.min(15, Math.floor(flags.pathLen))) & 0xf;
   const t = Math.max(0, Math.min(3, Math.floor(flags.rcType))) & 0x3;
-  const a = Math.max(0, Math.min(1023, Math.floor(flags.age))) & 0x3ff;
-  return ((a << 22) | (t << 20) | (l << 16) | (k << 12) | m) >>> 0;
+  const a = Math.max(0, Math.min(511, Math.floor(flags.age))) & 0x1ff;
+  const s = flags.isPrimarySpecular ? 1 : 0;
+  return ((s << 31) | (a << 22) | (t << 20) | (l << 16) | (k << 12) | m) >>> 0;
 }
 
 /**
@@ -271,7 +280,8 @@ export function unpackPathFlags(word: number): PathReservoirFlags {
     rcBounce: (word >>> 12) & 0xf,
     pathLen: (word >>> 16) & 0xf,
     rcType: (word >>> 20) & 0x3,
-    age: (word >>> 22) & 0x3ff,
+    age: (word >>> 22) & 0x1ff,
+    isPrimarySpecular: ((word >>> 31) & 1) === 1,
   };
 }
 

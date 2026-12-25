@@ -19,6 +19,11 @@ function toggle(
     | 'enableSunLight'
     | 'enableHdri'
     | 'animateOrb'
+    | 'enableTaa'
+    | 'enableBloom'
+    | 'enableMultiScatterGgx'
+    | 'enableDirectMis'
+    | 'enableVirtualReproj'
 ): void {
   store.patchSettings({ [key]: !store.settings[key] });
 }
@@ -36,7 +41,9 @@ function setNumber(
     | 'sunElevationDeg'
     | 'sunIntensity'
     | 'hdriIntensity'
-    | 'exposureEv',
+    | 'exposureEv'
+    | 'bloomStrength'
+    | 'taaBlend',
   event: Event
 ): void {
   const val = Number((event.target as HTMLInputElement).value);
@@ -358,6 +365,89 @@ function setNumber(
             </button>
           </div>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel-section">
+    <h3 class="section-title">Visual Quality &amp; Post-FX</h3>
+
+    <div class="toggle-grid">
+      <label class="toggle-row">
+        <input
+          type="checkbox"
+          :checked="store.settings.enableTaa"
+          @change="toggle('enableTaa')"
+        />
+        <span>HDR Catmull-Rom TAA</span>
+      </label>
+
+      <label class="toggle-row">
+        <input
+          type="checkbox"
+          :checked="store.settings.enableBloom"
+          @change="toggle('enableBloom')"
+        />
+        <span>Physical HDR Bloom</span>
+      </label>
+
+      <label class="toggle-row">
+        <input
+          type="checkbox"
+          :checked="store.settings.enableMultiScatterGgx"
+          @change="toggle('enableMultiScatterGgx')"
+        />
+        <span>Multi-Scatter GGX</span>
+      </label>
+
+      <label class="toggle-row">
+        <input
+          type="checkbox"
+          :checked="store.settings.enableDirectMis"
+          @change="toggle('enableDirectMis')"
+        />
+        <span>Direct BSDF + HDRI MIS</span>
+      </label>
+
+      <label class="toggle-row">
+        <input
+          type="checkbox"
+          :checked="store.settings.enableVirtualReproj"
+          @change="toggle('enableVirtualReproj')"
+        />
+        <span>Specular Virtual Reprojection</span>
+      </label>
+    </div>
+
+    <div class="slider-group">
+      <div class="slider-row">
+        <div class="slider-label">
+          <span>Bloom Strength</span>
+          <span>{{ store.settings.bloomStrength.toFixed(3) }}</span>
+        </div>
+        <input
+          type="range"
+          min="0"
+          max="0.20"
+          step="0.005"
+          :value="store.settings.bloomStrength"
+          @input="setNumber('bloomStrength', $event)"
+        />
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-label">
+          <span>TAA History Blend</span>
+          <span>{{ store.settings.taaBlend.toFixed(2) }}</span>
+        </div>
+        <input
+          type="range"
+          min="0.50"
+          max="0.94"
+          step="0.02"
+          :value="store.settings.taaBlend"
+          @input="setNumber('taaBlend', $event)"
+        />
       </div>
     </div>
   </section>

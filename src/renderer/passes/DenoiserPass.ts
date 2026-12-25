@@ -13,14 +13,14 @@ import type { BindGroupProvider } from './GBufferPass';
 const ATROUS_STEP_SIZES = [1, 2, 4, 8] as const;
 
 /**
- * Pass 6 (SVGF Spatiotemporal Denoiser):
- * - Sub-pass 6A (`temporal_accum.wgsl`): motion-reprojects demodulated lighting and
- *   accumulates 1st/2nd luminance moments (`mu`, `mu^2`) to estimate per-pixel variance.
- * - Sub-pass 6B (`atrous.wgsl`): runs 4 edge-stopping wavelet iterations (steps 1, 2, 4, 8),
- *   always writing the final denoised result into `atrousPingPong[1]`.
+ * Pass 6 (Dual-Channel Diffuse & Specular SVGF Spatiotemporal Denoiser):
+ * - Sub-pass 6A (`temporal_accum.wgsl`): surface-reprojects Diffuse and
+ *   virtual-hit-reprojects Specular, accumulating 1st/2nd luminance moments.
+ * - Sub-pass 6B (`atrous.wgsl`): runs 4 roughness-adaptive À-Trous wavelet
+ *   iterations and remodulates Diffuse + Specular + Emissive into `hdrResolvedTex`.
  */
 export class DenoiserPass implements RenderPassNode {
-  public readonly name = '6. SVGF Denoiser';
+  public readonly name = '6. Dual SVGF Denoiser';
   private readonly temporalPipeline: GPUComputePipeline;
   private readonly atrousPipeline: GPUComputePipeline;
   private readonly temporalLayout: GPUBindGroupLayout;
@@ -30,7 +30,6 @@ export class DenoiserPass implements RenderPassNode {
 
   private cachedResourcesRef: ViewportResources | null = null;
   private cachedTemporalGroups: readonly [GPUBindGroup, GPUBindGroup] | null = null;
-  // For each currPingPong (0|1), 4 À-Trous iteration bind groups landing in atrousPingPong[1]
   private cachedAtrousGroups: readonly [readonly GPUBindGroup[], readonly GPUBindGroup[]] | null =
     null;
 
@@ -56,96 +55,82 @@ export class DenoiserPass implements RenderPassNode {
     layouts: SharedLayouts,
     bindings: BindGroupProvider
   ): Promise<DenoiserPass> {
+    const texEntry = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: GPUShaderStage.COMPUTE,
+      texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+    });
+    const outTexEntry = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: GPUShaderStage.COMPUTE,
+      storageTexture: { access: 'write-only', format: 'rgba16float' },
+    });
+
     const temporalLayout = device.createBindGroupLayout({
-      label: 'Layout-DenoiserTemporal-Group2',
+      label: 'Layout-DualDenoiserTemporal-Group2',
       entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-        {
-          binding: 3,
-          visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: 'write-only', format: 'rgba16float' },
-        },
-        {
-          binding: 4,
-          visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: 'write-only', format: 'rgba16float' },
-        },
-        {
-          binding: 5,
-          visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
+        texEntry(0),
+        texEntry(1),
+        texEntry(2),
+        texEntry(3),
+        texEntry(4),
+        texEntry(5),
+        texEntry(6),
+        texEntry(7),
+        outTexEntry(8),
+        outTexEntry(9),
+        outTexEntry(10),
+        outTexEntry(11),
       ],
     });
 
     const atrousLayout = device.createBindGroupLayout({
-      label: 'Layout-DenoiserAtrous-Group2',
+      label: 'Layout-DualDenoiserAtrous-Group2',
       entries: [
+        texEntry(0),
+        texEntry(1),
+        texEntry(2),
+        texEntry(3),
+        outTexEntry(4),
+        outTexEntry(5),
+        outTexEntry(6),
         {
-          binding: 0,
-          visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: 'write-only', format: 'rgba16float' },
-        },
-        {
-          binding: 3,
+          binding: 7,
           visibility: GPUShaderStage.COMPUTE,
           buffer: { type: 'uniform' },
         },
       ],
     });
 
-    const temporalMod = cache.getOrCreateShaderModule('DenoiserTemporal', temporalAccumWgsl);
-    const atrousMod = cache.getOrCreateShaderModule('DenoiserAtrous', atrousWgsl);
+    const temporalMod = cache.getOrCreateShaderModule('DualDenoiserTemporal', temporalAccumWgsl);
+    const atrousMod = cache.getOrCreateShaderModule('DualDenoiserAtrous', atrousWgsl);
 
-    const temporalPipeline = await cache.getOrCreateComputePipeline('DenoiserTemporal', {
-      label: 'Pipeline-DenoiserTemporal',
+    const temporalPipeline = await cache.getOrCreateComputePipeline('DualDenoiserTemporal', {
+      label: 'Pipeline-DualDenoiserTemporal',
       layout: device.createPipelineLayout({
-        label: 'PipelineLayout-DenoiserTemporal',
+        label: 'PipelineLayout-DualDenoiserTemporal',
         bindGroupLayouts: [layouts.frameLayout, layouts.gbufferLayout, temporalLayout],
       }),
       compute: { module: temporalMod, entryPoint: 'main' },
     });
 
-    const atrousPipeline = await cache.getOrCreateComputePipeline('DenoiserAtrous', {
-      label: 'Pipeline-DenoiserAtrous',
+    const atrousPipeline = await cache.getOrCreateComputePipeline('DualDenoiserAtrous', {
+      label: 'Pipeline-DualDenoiserAtrous',
       layout: device.createPipelineLayout({
-        label: 'PipelineLayout-DenoiserAtrous',
+        label: 'PipelineLayout-DualDenoiserAtrous',
         bindGroupLayouts: [layouts.frameLayout, layouts.gbufferLayout, atrousLayout],
       }),
       compute: { module: atrousMod, entryPoint: 'main' },
     });
 
-    const stepUniformBuffers = ATROUS_STEP_SIZES.map((step) => {
+    const stepUniformBuffers = ATROUS_STEP_SIZES.map((step, i) => {
+      const isFinal = i === ATROUS_STEP_SIZES.length - 1 ? 1 : 0;
       const buf = device.createBuffer({
-        label: `AtrousStep-${step}`,
+        label: `DualAtrousStep-${step}`,
         size: 16,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
-      device.queue.writeBuffer(buf, 0, new Uint32Array([step, 0, 0, 0]));
+      device.queue.writeBuffer(buf, 0, new Uint32Array([step, isFinal, 0, 0]));
       return buf;
     });
 
@@ -189,14 +174,14 @@ export class DenoiserPass implements RenderPassNode {
         | undefined,
     });
 
-    // 6A: Temporal moments accumulation
+    // 6A: Dual-channel temporal accumulation
     pass.setPipeline(this.temporalPipeline);
     pass.setBindGroup(0, frameGroup);
     pass.setBindGroup(1, gbGroup);
     pass.setBindGroup(2, this.cachedTemporalGroups[ctx.currPingPong]);
     pass.dispatchWorkgroups(workgroupsX, workgroupsY, 1);
 
-    // 6B: 4-iteration À-Trous edge-stopping wavelet filter
+    // 6B: 4-iteration roughness-adaptive À-Trous + final HDR remodulation
     pass.setPipeline(this.atrousPipeline);
     pass.setBindGroup(0, frameGroup);
     pass.setBindGroup(1, gbGroup);
@@ -221,15 +206,21 @@ export class DenoiserPass implements RenderPassNode {
   ): GPUBindGroup {
     const prevIdx = ((currIdx + 1) % 2) as 0 | 1;
     return device.createBindGroup({
-      label: `BindGroup-DenoiserTemporal-${currIdx}`,
+      label: `BindGroup-DualDenoiserTemporal-${currIdx}`,
       layout: this.temporalLayout,
       entries: [
-        { binding: 0, resource: r.rawIndirectView },
-        { binding: 1, resource: r.denoiseColorView[prevIdx] },
-        { binding: 2, resource: r.denoiseMomentsView[prevIdx] },
-        { binding: 3, resource: r.denoiseColorView[currIdx] },
-        { binding: 4, resource: r.denoiseMomentsView[currIdx] },
-        { binding: 5, resource: r.directLightView },
+        { binding: 0, resource: r.directDiffuseView },
+        { binding: 1, resource: r.directSpecularView },
+        { binding: 2, resource: r.indirectDiffuseView },
+        { binding: 3, resource: r.indirectSpecularView },
+        { binding: 4, resource: r.denoiseDiffColorView[prevIdx] },
+        { binding: 5, resource: r.denoiseDiffMomentsView[prevIdx] },
+        { binding: 6, resource: r.denoiseSpecColorView[prevIdx] },
+        { binding: 7, resource: r.denoiseSpecMomentsView[prevIdx] },
+        { binding: 8, resource: r.denoiseDiffColorView[currIdx] },
+        { binding: 9, resource: r.denoiseDiffMomentsView[currIdx] },
+        { binding: 10, resource: r.denoiseSpecColorView[currIdx] },
+        { binding: 11, resource: r.denoiseSpecMomentsView[currIdx] },
       ],
     });
   }
@@ -239,21 +230,31 @@ export class DenoiserPass implements RenderPassNode {
     r: ViewportResources,
     currIdx: 0 | 1
   ): readonly GPUBindGroup[] {
-    const momentsView = r.denoiseMomentsView[currIdx];
+    const diffMomView = r.denoiseDiffMomentsView[currIdx];
+    const specMomView = r.denoiseSpecMomentsView[currIdx];
     return ATROUS_STEP_SIZES.map((step, i) => {
-      const inView =
+      const inDiffView =
         i === 0
-          ? r.denoiseColorView[currIdx]
-          : r.atrousPingPongView[(i - 1) % 2 as 0 | 1];
-      const outView = r.atrousPingPongView[(i % 2) as 0 | 1];
+          ? r.denoiseDiffColorView[currIdx]
+          : r.atrousDiffPingPongView[((i - 1) % 2) as 0 | 1];
+      const inSpecView =
+        i === 0
+          ? r.denoiseSpecColorView[currIdx]
+          : r.atrousSpecPingPongView[((i - 1) % 2) as 0 | 1];
+      const outDiffView = r.atrousDiffPingPongView[(i % 2) as 0 | 1];
+      const outSpecView = r.atrousSpecPingPongView[(i % 2) as 0 | 1];
       return device.createBindGroup({
-        label: `BindGroup-Atrous-P${currIdx}-Step${step}`,
+        label: `BindGroup-DualAtrous-P${currIdx}-Step${step}`,
         layout: this.atrousLayout,
         entries: [
-          { binding: 0, resource: inView },
-          { binding: 1, resource: momentsView },
-          { binding: 2, resource: outView },
-          { binding: 3, resource: { buffer: this.stepUniformBuffers[i]! } },
+          { binding: 0, resource: inDiffView },
+          { binding: 1, resource: diffMomView },
+          { binding: 2, resource: inSpecView },
+          { binding: 3, resource: specMomView },
+          { binding: 4, resource: outDiffView },
+          { binding: 5, resource: outSpecView },
+          { binding: 6, resource: r.hdrResolvedView },
+          { binding: 7, resource: { buffer: this.stepUniformBuffers[i]! } },
         ],
       });
     });

@@ -14,7 +14,7 @@ import type { BindGroupProvider } from './GBufferPass';
  * applies AgX or ACES Filmic tone mapping + gamma, or outputs any of the 9 debug views.
  */
 export class TonemapPass implements RenderPassNode {
-  public readonly name = '7. Composite & Tonemap';
+  public readonly name = '9. Composite & Tonemap';
   private readonly pipeline: GPURenderPipeline;
   private readonly passLayout: GPUBindGroupLayout;
   private readonly bindings: BindGroupProvider;
@@ -49,7 +49,7 @@ export class TonemapPass implements RenderPassNode {
         {
           binding: 1,
           visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+          texture: { sampleType: 'float', viewDimension: '2d' },
         },
         {
           binding: 2,
@@ -127,10 +127,9 @@ export class TonemapPass implements RenderPassNode {
       label: `BindGroup-Tonemap-${currIdx}`,
       layout: this.passLayout,
       entries: [
-        { binding: 0, resource: r.directLightView },
-        // Final 4-iteration À-Trous output lands in atrousPingPong[1]
-        { binding: 1, resource: r.atrousPingPongView[1] },
-        { binding: 2, resource: r.rawIndirectView },
+        { binding: 0, resource: r.taaHistoryView[currIdx] },
+        { binding: 1, resource: r.bloomUpMips[0]!.view },
+        { binding: 2, resource: r.directDiffuseView },
         { binding: 3, resource: r.referenceAccumView[currIdx] },
       ],
     });

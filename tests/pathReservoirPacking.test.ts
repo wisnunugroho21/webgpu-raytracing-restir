@@ -25,12 +25,12 @@ describe('ReSTIR PT 64-Byte PathReservoir Packing', () => {
     expect(STRUCT_FIELD_OFFSETS.PathReservoir.M_and_flags).toBe(60);
   });
 
-  it('round-trips M, rcBounce, pathLen, rcType, and age bitfields cleanly', () => {
+  it('round-trips M, rcBounce, pathLen, rcType, age, and isPrimarySpecular bitfields cleanly', () => {
     const cases = [
-      { M: 1, rcBounce: 2, pathLen: 3, rcType: RC_TYPE_SURFACE, age: 0 },
-      { M: 20, rcBounce: 3, pathLen: 4, rcType: RC_TYPE_NEE_LIGHT, age: 42 },
-      { M: 4095, rcBounce: 7, pathLen: 6, rcType: RC_TYPE_PURE_REPLAY, age: 1023 },
-      { M: 0, rcBounce: 0, pathLen: 0, rcType: RC_TYPE_INVALID, age: 0 },
+      { M: 1, rcBounce: 2, pathLen: 3, rcType: RC_TYPE_SURFACE, age: 0, isPrimarySpecular: false },
+      { M: 20, rcBounce: 3, pathLen: 4, rcType: RC_TYPE_NEE_LIGHT, age: 42, isPrimarySpecular: true },
+      { M: 4095, rcBounce: 7, pathLen: 6, rcType: RC_TYPE_PURE_REPLAY, age: 511, isPrimarySpecular: true },
+      { M: 0, rcBounce: 0, pathLen: 0, rcType: RC_TYPE_INVALID, age: 0, isPrimarySpecular: false },
     ];
 
     for (const input of cases) {

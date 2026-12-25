@@ -1,3 +1,5 @@
+import { MipmapGenerator } from './MipmapGenerator';
+
 /** Sentinel value packed into `MaterialGPU.texHandles` when a texture slot is unbound. */
 export const TEXTURE_TIER_NONE = 0xffffffff;
 /** Square texture resolutions for the 3 `texture_2d_array<f32>` binding pools. */
@@ -13,6 +15,7 @@ export interface TextureTierHandle {
 
 interface TierPool {
   readonly resolution: number;
+  readonly mipLevelCount: number;
   readonly maxLayers: number;
   readonly texture: GPUTexture;
   readonly view: GPUTextureView;
@@ -22,15 +25,17 @@ interface TierPool {
 
 /**
  * Manages 3 resolution-tiered `texture_2d_array<f32>` pools (512, 1024, 2048)
- * so dozens of loaded glTF/GLB models with unique textures can be sampled from
- * a single WGSL compute shader without exceeding binding limits.
+ * with full GPU mipmap chains so dozens of loaded glTF/GLB models can be sampled
+ * with 16x hardware anisotropic filtering in G-Buffer and ray-cone LODs in compute.
  */
 export class TextureTierManager {
   private readonly device: GPUDevice;
+  private readonly mipGenerator: MipmapGenerator;
   private readonly pools: readonly TierPool[];
 
   constructor(device: GPUDevice, maxArrayLayers: number) {
     this.device = device;
+    this.mipGenerator = new MipmapGenerator(device);
     const cappedLayers = Math.max(8, Math.min(maxArrayLayers, 128));
     // Tier 2 (2048x2048) uses fewer layers to stay within browser VRAM budgets
     const layerCounts = [
@@ -41,9 +46,11 @@ export class TextureTierManager {
 
     this.pools = TEXTURE_TIER_SIZES.map((resolution, tierIndex) => {
       const maxLayers = layerCounts[tierIndex] ?? 32;
+      const mipLevelCount = Math.floor(Math.log2(resolution)) + 1;
       const texture = device.createTexture({
         label: `SceneTextureTier${tierIndex}_${resolution}x${resolution}x${maxLayers}`,
         size: { width: resolution, height: resolution, depthOrArrayLayers: maxLayers },
+        mipLevelCount,
         format: 'rgba8unorm',
         usage:
           GPUTextureUsage.TEXTURE_BINDING |
@@ -53,6 +60,8 @@ export class TextureTierManager {
 
       const view = texture.createView({
         dimension: '2d-array',
+        baseMipLevel: 0,
+        mipLevelCount,
         baseArrayLayer: 0,
         arrayLayerCount: maxLayers,
       });
@@ -65,6 +74,7 @@ export class TextureTierManager {
 
       const pool: TierPool = {
         resolution,
+        mipLevelCount,
         maxLayers,
         texture,
         view,
@@ -93,9 +103,12 @@ export class TextureTierManager {
    * Estimates total reserved VRAM across all 3 texture array pools for telemetry display.
    */
   public getTotalVramBytes(): number {
-    return this.pools.reduce(
-      (sum, pool) => sum + pool.resolution * pool.resolution * 4 * pool.maxLayers,
-      0
+    // Full mipmap chain adds ~33% VRAM overhead over base mip 0
+    return Math.round(
+      this.pools.reduce(
+        (sum, pool) => sum + pool.resolution * pool.resolution * 4 * pool.maxLayers * 1.333,
+        0
+      )
     );
   }
 
@@ -150,6 +163,7 @@ export class TextureTierManager {
     this.device.queue.writeTexture(
       {
         texture: pool.texture,
+        mipLevel: 0,
         origin: { x: 0, y: 0, z: layer },
       },
       resampled.buffer,
@@ -161,6 +175,7 @@ export class TextureTierManager {
       { width: pool.resolution, height: pool.resolution, depthOrArrayLayers: 1 }
     );
 
+    this.mipGenerator.generateForArrayLayer(pool.texture, layer, pool.mipLevelCount);
     return { tier: tierIndex, layer };
   }
 
@@ -213,11 +228,12 @@ export class TextureTierManager {
     whitePixels.fill(255);
 
     this.device.queue.writeTexture(
-      { texture: pool.texture, origin: { x: 0, y: 0, z: 0 } },
+      { texture: pool.texture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
       whitePixels,
       { bytesPerRow: pool.resolution * 4, rowsPerImage: pool.resolution },
       { width: pool.resolution, height: pool.resolution, depthOrArrayLayers: 1 }
     );
+    this.mipGenerator.generateForArrayLayer(pool.texture, 0, pool.mipLevelCount);
   }
 }
 

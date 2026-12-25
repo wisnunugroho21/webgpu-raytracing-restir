@@ -33,7 +33,7 @@ describe('GPU Struct Byte Alignment & WGSL Bundling', () => {
 
     expect(STRUCT_FIELD_OFFSETS.PathReservoir.byteSize).toBe(64);
     expect(STRUCT_FIELD_OFFSETS.BvhNode.byteSize).toBe(32);
-    expect(STRUCT_FIELD_OFFSETS.FrameUniforms.byteSize).toBe(480);
+    expect(STRUCT_FIELD_OFFSETS.FrameUniforms.byteSize).toBe(512);
   });
 
   it('writes MaterialGPU fields at exact std430 byte offsets', () => {
@@ -109,6 +109,9 @@ describe('GPU Struct Byte Alignment & WGSL Bundling', () => {
       'src/shaders/restir/pt_spatial.wgsl',
       'src/shaders/denoise/temporal_accum.wgsl',
       'src/shaders/denoise/atrous.wgsl',
+      'src/shaders/post/taa_resolve.wgsl',
+      'src/shaders/post/bloom_downsample.wgsl',
+      'src/shaders/post/bloom_upsample.wgsl',
       'src/shaders/raster/composite.wgsl',
     ];
 

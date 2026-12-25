@@ -49,10 +49,15 @@ export class DirectLightPass implements RenderPassNode {
         {
           binding: 1,
           visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+          storageTexture: { access: 'write-only', format: 'rgba16float' },
         },
         {
           binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 3,
           visibility: GPUShaderStage.COMPUTE,
           storageTexture: { access: 'write-only', format: 'rgba32float' },
         },
@@ -114,9 +119,10 @@ export class DirectLightPass implements RenderPassNode {
       label: `BindGroup-DirectLight-${currIdx}`,
       layout: this.passLayout,
       entries: [
-        { binding: 0, resource: r.directLightView },
-        { binding: 1, resource: r.referenceAccumView[prevIdx] },
-        { binding: 2, resource: r.referenceAccumView[currIdx] },
+        { binding: 0, resource: r.directDiffuseView },
+        { binding: 1, resource: r.directSpecularView },
+        { binding: 2, resource: r.referenceAccumView[prevIdx] },
+        { binding: 3, resource: r.referenceAccumView[currIdx] },
       ],
     });
   }

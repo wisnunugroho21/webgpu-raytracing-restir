@@ -31,12 +31,13 @@ fn updatePathReservoir(
         (*dst).packedRcMat = cand.packedRcMat;
         (*dst).targetPdf = newTargetPdf;
         (*dst).rcRoughness = cand.rcRoughness;
-        (*dst).M_and_flags = packPtFlags(
+        (*dst).M_and_flags = packPtFlagsEx(
             getPtM(*dst),
             getPtRcBounce(cand),
             getPtPathLen(cand),
             getPtRcType(cand),
-            newAge
+            newAge,
+            isPtPrimarySpecular(cand)
         );
         return true;
     }

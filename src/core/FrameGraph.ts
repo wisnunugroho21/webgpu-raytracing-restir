@@ -1,7 +1,16 @@
 import type { GpuProfiler } from './GpuProfiler';
 
+export const BLOOM_MIP_COUNT = 5;
+
+export interface BloomMipLevel {
+  readonly width: number;
+  readonly height: number;
+  readonly texture: GPUTexture;
+  readonly view: GPUTextureView;
+}
+
 /**
- * Collection of all viewport-dependent GPU textures and ReSTIR reservoir buffers.
+ * Collection of all viewport-dependent GPU textures and ReSTIR PT reservoir buffers.
  * Ping-pong pairs (`[0, 1]`) are indexed by `frameIndex % 2` so passes can read
  * previous-frame history while writing current-frame results without read/write hazards.
  */
@@ -21,25 +30,43 @@ export interface ViewportResources {
   readonly gbufferEmissive: GPUTexture;
   readonly gbufferEmissiveView: GPUTextureView;
 
-  // Direct illumination & Demodulated ReSTIR PT indirect radiance targets
-  readonly directLightTex: GPUTexture;
-  readonly directLightView: GPUTextureView;
-  readonly rawIndirectTex: GPUTexture;
-  readonly rawIndirectView: GPUTextureView;
+  // Split Demodulated Direct & Indirect (Diffuse + Specular/HitDist) targets
+  readonly directDiffuseTex: GPUTexture;
+  readonly directDiffuseView: GPUTextureView;
+  readonly directSpecularTex: GPUTexture;
+  readonly directSpecularView: GPUTextureView;
+  readonly indirectDiffuseTex: GPUTexture;
+  readonly indirectDiffuseView: GPUTextureView;
+  readonly indirectSpecularTex: GPUTexture;
+  readonly indirectSpecularView: GPUTextureView;
 
-  // Ping-pong denoiser irradiance & moments
-  readonly denoiseColor: readonly [GPUTexture, GPUTexture];
-  readonly denoiseColorView: readonly [GPUTextureView, GPUTextureView];
-  readonly denoiseMoments: readonly [GPUTexture, GPUTexture];
-  readonly denoiseMomentsView: readonly [GPUTextureView, GPUTextureView];
-  readonly atrousPingPong: readonly [GPUTexture, GPUTexture];
-  readonly atrousPingPongView: readonly [GPUTextureView, GPUTextureView];
+  // Dual-channel SVGF denoiser ping-pong buffers (Diffuse + Specular)
+  readonly denoiseDiffColor: readonly [GPUTexture, GPUTexture];
+  readonly denoiseDiffColorView: readonly [GPUTextureView, GPUTextureView];
+  readonly denoiseDiffMoments: readonly [GPUTexture, GPUTexture];
+  readonly denoiseDiffMomentsView: readonly [GPUTextureView, GPUTextureView];
+  readonly denoiseSpecColor: readonly [GPUTexture, GPUTexture];
+  readonly denoiseSpecColorView: readonly [GPUTextureView, GPUTextureView];
+  readonly denoiseSpecMoments: readonly [GPUTexture, GPUTexture];
+  readonly denoiseSpecMomentsView: readonly [GPUTextureView, GPUTextureView];
+  readonly atrousDiffPingPong: readonly [GPUTexture, GPUTexture];
+  readonly atrousDiffPingPongView: readonly [GPUTextureView, GPUTextureView];
+  readonly atrousSpecPingPong: readonly [GPUTexture, GPUTexture];
+  readonly atrousSpecPingPongView: readonly [GPUTextureView, GPUTextureView];
+
+  // Remodulated linear HDR output -> TAA ping-pong -> 5-mip Bloom pyramid
+  readonly hdrResolvedTex: GPUTexture;
+  readonly hdrResolvedView: GPUTextureView;
+  readonly taaHistoryTex: readonly [GPUTexture, GPUTexture];
+  readonly taaHistoryView: readonly [GPUTextureView, GPUTextureView];
+  readonly bloomMips: readonly BloomMipLevel[];
+  readonly bloomUpMips: readonly BloomMipLevel[];
 
   // Progressive Reference Path Tracer ping-pong accumulation targets
   readonly referenceAccumTex: readonly [GPUTexture, GPUTexture];
   readonly referenceAccumView: readonly [GPUTextureView, GPUTextureView];
 
-  // ReSTIR PT 64-byte PathReservoir ping-pong buffers (in-place temporal merge drops init buffer)
+  // ReSTIR PT 64-byte PathReservoir ping-pong buffers
   readonly pathReservoirTemporalBuffers: readonly [GPUBuffer, GPUBuffer];
   readonly pathReservoirSpatialBuffers: readonly [GPUBuffer, GPUBuffer];
 }
@@ -71,7 +98,7 @@ const PATH_RESERVOIR_STRIDE_BYTES = 64;
 
 /**
  * Lightweight declarative FrameGraph owning all viewport-sized ping-pong
- * textures and ReSTIR reservoir buffers, ensuring clean disposal on resize.
+ * textures, Bloom mip pyramid, and ReSTIR PT reservoir buffers.
  */
 export class FrameGraph {
   private readonly device: GPUDevice;
@@ -84,9 +111,6 @@ export class FrameGraph {
     this.profiler = profiler;
   }
 
-  /**
-   * Registers the ordered sequence of passes executed on every frame.
-   */
   public setPasses(passes: readonly RenderPassNode[]): void {
     this.passes = [...passes];
   }
@@ -95,12 +119,6 @@ export class FrameGraph {
     return this.resources;
   }
 
-  /**
-   * Ensures all viewport-sized textures and reservoir buffers match `(width, height)`.
-   * Reallocates and destroys stale GPU resources only when dimensions actually change.
-   *
-   * @returns `true` if resources were recreated (signaling passes to refresh bind groups).
-   */
   public ensureSize(width: number, height: number): boolean {
     const safeWidth = Math.max(1, Math.floor(width));
     const safeHeight = Math.max(1, Math.floor(height));
@@ -118,10 +136,6 @@ export class FrameGraph {
     return true;
   }
 
-  /**
-   * Encodes all registered passes into a single command buffer, resolves GPU
-   * timestamps, submits to the device queue, and polls non-blocking profiler readbacks.
-   */
   public executeFrame(swapchainView: GPUTextureView, frameIndex: number): void {
     if (!this.resources) {
       return;
@@ -155,9 +169,6 @@ export class FrameGraph {
     this.profiler.pollReadbacks();
   }
 
-  /**
-   * Releases all viewport-scoped GPU textures and reservoir buffers.
-   */
   public destroy(): void {
     this.destroyResources();
     this.passes = [];
@@ -170,18 +181,18 @@ export class FrameGraph {
     const createColorTex = (
       label: string,
       format: GPUTextureFormat,
-      extraUsage: GPUTextureUsageFlags = 0
+      w = width,
+      h = height
     ): GPUTexture =>
       this.device.createTexture({
         label,
-        size: { width, height },
+        size: { width: w, height: h },
         format,
         usage:
           GPUTextureUsage.TEXTURE_BINDING |
           GPUTextureUsage.STORAGE_BINDING |
           GPUTextureUsage.COPY_SRC |
-          GPUTextureUsage.COPY_DST |
-          extraUsage,
+          GPUTextureUsage.COPY_DST,
       });
 
     const createRasterTex = (label: string, format: GPUTextureFormat): GPUTexture =>
@@ -209,15 +220,55 @@ export class FrameGraph {
     const gbufferMotionMeta = createRasterTex('GBuffer-MotionMeta', 'rgba16float');
     const gbufferEmissive = createRasterTex('GBuffer-Emissive', 'rgba16float');
 
-    const directLightTex = createColorTex('DirectLight-RGBA16F', 'rgba16float');
-    const rawIndirectTex = createColorTex('RawIndirectPT-RGBA16F', 'rgba16float');
+    const directDiffuseTex = createColorTex('DirectDiffuse-RGBA16F', 'rgba16float');
+    const directSpecularTex = createColorTex('DirectSpecular-RGBA16F', 'rgba16float');
+    const indirectDiffuseTex = createColorTex('IndirectDiffuse-RGBA16F', 'rgba16float');
+    const indirectSpecularTex = createColorTex('IndirectSpecular-RGBA16F', 'rgba16float');
 
-    const denoiseColor0 = createColorTex('DenoiseColor-0', 'rgba16float');
-    const denoiseColor1 = createColorTex('DenoiseColor-1', 'rgba16float');
-    const denoiseMoments0 = createColorTex('DenoiseMoments-0', 'rgba16float');
-    const denoiseMoments1 = createColorTex('DenoiseMoments-1', 'rgba16float');
-    const atrous0 = createColorTex('AtrousPingPong-0', 'rgba16float');
-    const atrous1 = createColorTex('AtrousPingPong-1', 'rgba16float');
+    const denoiseDiffColor0 = createColorTex('DenoiseDiffColor-0', 'rgba16float');
+    const denoiseDiffColor1 = createColorTex('DenoiseDiffColor-1', 'rgba16float');
+    const denoiseDiffMoments0 = createColorTex('DenoiseDiffMoments-0', 'rgba16float');
+    const denoiseDiffMoments1 = createColorTex('DenoiseDiffMoments-1', 'rgba16float');
+
+    const denoiseSpecColor0 = createColorTex('DenoiseSpecColor-0', 'rgba16float');
+    const denoiseSpecColor1 = createColorTex('DenoiseSpecColor-1', 'rgba16float');
+    const denoiseSpecMoments0 = createColorTex('DenoiseSpecMoments-0', 'rgba16float');
+    const denoiseSpecMoments1 = createColorTex('DenoiseSpecMoments-1', 'rgba16float');
+
+    const atrousDiff0 = createColorTex('AtrousDiff-0', 'rgba16float');
+    const atrousDiff1 = createColorTex('AtrousDiff-1', 'rgba16float');
+    const atrousSpec0 = createColorTex('AtrousSpec-0', 'rgba16float');
+    const atrousSpec1 = createColorTex('AtrousSpec-1', 'rgba16float');
+
+    const hdrResolvedTex = createColorTex('HdrResolved-RGBA16F', 'rgba16float');
+    const taaHistory0 = createColorTex('TaaHistory-0', 'rgba16float');
+    const taaHistory1 = createColorTex('TaaHistory-1', 'rgba16float');
+
+    const bloomMips: BloomMipLevel[] = [];
+    const bloomUpMips: BloomMipLevel[] = [];
+    let bw = Math.max(2, Math.floor(width / 2));
+    let bh = Math.max(2, Math.floor(height / 2));
+    for (let i = 0; i < BLOOM_MIP_COUNT; i++) {
+      const tex = createColorTex(`BloomDownMip-${i}-${bw}x${bh}`, 'rgba16float', bw, bh);
+      bloomMips.push({
+        width: bw,
+        height: bh,
+        texture: tex,
+        view: tex.createView(),
+      });
+      if (i < BLOOM_MIP_COUNT - 1) {
+        const upTex = createColorTex(`BloomUpMip-${i}-${bw}x${bh}`, 'rgba16float', bw, bh);
+        bloomUpMips.push({
+          width: bw,
+          height: bh,
+          texture: upTex,
+          view: upTex.createView(),
+        });
+      }
+      bw = Math.max(2, Math.floor(bw / 2));
+      bh = Math.max(2, Math.floor(bh / 2));
+    }
+
     const referenceAccum0 = createColorTex('ReferencePT-Accum-0', 'rgba32float');
     const referenceAccum1 = createColorTex('ReferencePT-Accum-1', 'rgba32float');
 
@@ -244,16 +295,32 @@ export class FrameGraph {
       gbufferMotionMetaView: gbufferMotionMeta.createView(),
       gbufferEmissive,
       gbufferEmissiveView: gbufferEmissive.createView(),
-      directLightTex,
-      directLightView: directLightTex.createView(),
-      rawIndirectTex,
-      rawIndirectView: rawIndirectTex.createView(),
-      denoiseColor: [denoiseColor0, denoiseColor1],
-      denoiseColorView: [denoiseColor0.createView(), denoiseColor1.createView()],
-      denoiseMoments: [denoiseMoments0, denoiseMoments1],
-      denoiseMomentsView: [denoiseMoments0.createView(), denoiseMoments1.createView()],
-      atrousPingPong: [atrous0, atrous1],
-      atrousPingPongView: [atrous0.createView(), atrous1.createView()],
+      directDiffuseTex,
+      directDiffuseView: directDiffuseTex.createView(),
+      directSpecularTex,
+      directSpecularView: directSpecularTex.createView(),
+      indirectDiffuseTex,
+      indirectDiffuseView: indirectDiffuseTex.createView(),
+      indirectSpecularTex,
+      indirectSpecularView: indirectSpecularTex.createView(),
+      denoiseDiffColor: [denoiseDiffColor0, denoiseDiffColor1],
+      denoiseDiffColorView: [denoiseDiffColor0.createView(), denoiseDiffColor1.createView()],
+      denoiseDiffMoments: [denoiseDiffMoments0, denoiseDiffMoments1],
+      denoiseDiffMomentsView: [denoiseDiffMoments0.createView(), denoiseDiffMoments1.createView()],
+      denoiseSpecColor: [denoiseSpecColor0, denoiseSpecColor1],
+      denoiseSpecColorView: [denoiseSpecColor0.createView(), denoiseSpecColor1.createView()],
+      denoiseSpecMoments: [denoiseSpecMoments0, denoiseSpecMoments1],
+      denoiseSpecMomentsView: [denoiseSpecMoments0.createView(), denoiseSpecMoments1.createView()],
+      atrousDiffPingPong: [atrousDiff0, atrousDiff1],
+      atrousDiffPingPongView: [atrousDiff0.createView(), atrousDiff1.createView()],
+      atrousSpecPingPong: [atrousSpec0, atrousSpec1],
+      atrousSpecPingPongView: [atrousSpec0.createView(), atrousSpec1.createView()],
+      hdrResolvedTex,
+      hdrResolvedView: hdrResolvedTex.createView(),
+      taaHistoryTex: [taaHistory0, taaHistory1],
+      taaHistoryView: [taaHistory0.createView(), taaHistory1.createView()],
+      bloomMips,
+      bloomUpMips,
       referenceAccumTex: [referenceAccum0, referenceAccum1],
       referenceAccumView: [referenceAccum0.createView(), referenceAccum1.createView()],
       pathReservoirTemporalBuffers: [
@@ -279,14 +346,31 @@ export class FrameGraph {
     r.gbufferAlbedoMetallic[1].destroy();
     r.gbufferMotionMeta.destroy();
     r.gbufferEmissive.destroy();
-    r.directLightTex.destroy();
-    r.rawIndirectTex.destroy();
-    r.denoiseColor[0].destroy();
-    r.denoiseColor[1].destroy();
-    r.denoiseMoments[0].destroy();
-    r.denoiseMoments[1].destroy();
-    r.atrousPingPong[0].destroy();
-    r.atrousPingPong[1].destroy();
+    r.directDiffuseTex.destroy();
+    r.directSpecularTex.destroy();
+    r.indirectDiffuseTex.destroy();
+    r.indirectSpecularTex.destroy();
+    r.denoiseDiffColor[0].destroy();
+    r.denoiseDiffColor[1].destroy();
+    r.denoiseDiffMoments[0].destroy();
+    r.denoiseDiffMoments[1].destroy();
+    r.denoiseSpecColor[0].destroy();
+    r.denoiseSpecColor[1].destroy();
+    r.denoiseSpecMoments[0].destroy();
+    r.denoiseSpecMoments[1].destroy();
+    r.atrousDiffPingPong[0].destroy();
+    r.atrousDiffPingPong[1].destroy();
+    r.atrousSpecPingPong[0].destroy();
+    r.atrousSpecPingPong[1].destroy();
+    r.hdrResolvedTex.destroy();
+    r.taaHistoryTex[0].destroy();
+    r.taaHistoryTex[1].destroy();
+    for (const mip of r.bloomMips) {
+      mip.texture.destroy();
+    }
+    for (const mip of r.bloomUpMips) {
+      mip.texture.destroy();
+    }
     r.referenceAccumTex[0].destroy();
     r.referenceAccumTex[1].destroy();
     r.pathReservoirTemporalBuffers[0].destroy();

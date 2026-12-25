@@ -139,6 +139,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     var prefixThroughput = vec3<f32>(1.0);
     var foundRc = false;
+    var primaryIsSpec = false;
 
     // Locked-in reconnection vertex x_k state once first rough edge is crossed
     var rcBounce : u32 = 0u;
@@ -162,13 +163,19 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
         if (bsdf.pdf <= 1e-6) {
             break;
         }
+        if (b == 1u) {
+            primaryIsSpec = bsdf.isSpecular;
+        }
 
         let rayOrig = offsetRayOrigin(currPos, currGeoN);
         let hit = traceClosestHit(rayOrig, bsdf.dir, RAY_T_MAX);
 
         // --- Case 1: Ray escapes to HDRI environment dome ---
         if (!hit.hit) {
-            let skyRad = evaluateHdriEnv(bsdf.dir);
+            var skyRad = evaluateHdriEnv(bsdf.dir);
+            if (b == 1u && (frame.restirConfig.x & RESTIR_FLAG_DIRECT_MIS) != 0u) {
+                skyRad = skyRad * powerHeuristic(bsdf.pdf, pdfHdriLight(bsdf.dir));
+            }
             if (luminance(skyRad) > 1e-6) {
                 if (!foundRc) {
                     // Pure Random Replay sky escape (rcRoughness = -1.0 marks sky escape)
@@ -179,7 +186,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
                         var cand = emptyPathReservoir();
                         cand.initSeed = initSeed;
                         cand.rcRoughness = -1.0;
-                        cand.M_and_flags = packPtFlags(1u, 0u, b, RC_TYPE_PURE_REPLAY, 0u);
+                        cand.M_and_flags = packPtFlagsEx(1u, 0u, b, RC_TYPE_PURE_REPLAY, 0u, primaryIsSpec);
                         updatePathReservoir(&res, cand, pHat, pathF, pHat, currPos, 0u, &selectRng);
                     }
                 } else {
@@ -208,7 +215,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
                         cand.packedRcWi = packOctNormal(wi);
                         cand.packedRcMat = rcMat;
                         cand.rcRoughness = rcRough;
-                        cand.M_and_flags = packPtFlags(1u, rcBounce, b, RC_TYPE_SURFACE, 0u);
+                        cand.M_and_flags = packPtFlagsEx(1u, rcBounce, b, RC_TYPE_SURFACE, 0u, primaryIsSpec);
                         updatePathReservoir(&res, cand, pHat / rcEdgePdf, pathF, pHat, rcPrePos, 0u, &selectRng);
                     }
                 }
@@ -281,7 +288,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
                         cand.initSeed = initSeed;
                         cand.packedRcIrradiance = packRgb9e5(emLight.radiance);
                         cand.rcRoughness = 1.0;
-                        cand.M_and_flags = packPtFlags(1u, b + 2u, b + 1u, RC_TYPE_NEE_LIGHT, 0u);
+                        cand.M_and_flags = packPtFlagsEx(1u, b + 2u, b + 1u, RC_TYPE_NEE_LIGHT, 0u, primaryIsSpec);
                         updatePathReservoir(&res, cand, pHat / emLight.pdfSolid, pathF, pHat, surf.position, 0u, &selectRng);
                     }
                 } else {
@@ -318,7 +325,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
                         cand.packedRcWi = packOctNormal(emLight.dir);
                         cand.packedRcMat = rcMat;
                         cand.rcRoughness = rcRough;
-                        cand.M_and_flags = packPtFlags(1u, rcBounce, b + 1u, RC_TYPE_SURFACE, 0u);
+                        cand.M_and_flags = packPtFlagsEx(1u, rcBounce, b + 1u, RC_TYPE_SURFACE, 0u, primaryIsSpec);
                         updatePathReservoir(&res, cand, pHat / rcEdgePdf, pathF, pHat, rcPrePos, 0u, &selectRng);
                     }
                 } else {
@@ -341,7 +348,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
                         cand.packedRcWi = packOctNormal(rcContWi);
                         cand.packedRcMat = rcMat;
                         cand.rcRoughness = rcRough;
-                        cand.M_and_flags = packPtFlags(1u, rcBounce, b + 1u, RC_TYPE_SURFACE, 0u);
+                        cand.M_and_flags = packPtFlagsEx(1u, rcBounce, b + 1u, RC_TYPE_SURFACE, 0u, primaryIsSpec);
                         updatePathReservoir(&res, cand, pHat / rcEdgePdf, pathF, pHat, rcPrePos, 0u, &selectRng);
                     }
                 }
@@ -371,7 +378,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
                             cand.initSeed = initSeed;
                             cand.packedRcIrradiance = packRgb9e5(sunRad);
                             cand.rcRoughness = 1.0;
-                            cand.M_and_flags = packPtFlags(1u, b + 2u, b + 1u, RC_TYPE_NEE_LIGHT, 0u);
+                            cand.M_and_flags = packPtFlagsEx(1u, b + 2u, b + 1u, RC_TYPE_NEE_LIGHT, 0u, primaryIsSpec);
                         } else {
                             cand.initSeed = initSeed;
                             cand.rcRoughness = 0.0;
@@ -402,7 +409,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
                         cand.packedRcWi = packOctNormal(wi);
                         cand.packedRcMat = rcMat;
                         cand.rcRoughness = rcRough;
-                        cand.M_and_flags = packPtFlags(1u, rcBounce, b + 1u, RC_TYPE_SURFACE, 0u);
+                        cand.M_and_flags = packPtFlagsEx(1u, rcBounce, b + 1u, RC_TYPE_SURFACE, 0u, primaryIsSpec);
                         updatePathReservoir(&res, cand, pHat / rcEdgePdf, pathF, pHat, rcPrePos, 0u, &selectRng);
                     }
                 }
